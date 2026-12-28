@@ -21,6 +21,7 @@
 #include <sys/errno.h>
 
 #include "../../common/block-io/DiskIdentity.h"
+#include <Sm8750ExternalRoot.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
@@ -1136,6 +1137,7 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   int ok = 0;
   if (!storeMode ()) reason = "off";
   else if (!layoutReady () || !gHost.ready) reason = "no macos partition layout";
+  else if (!gAllowedData.first) reason = "no macos partition";
   else if (gStoreRegionBlocks) reason = "already open";
   else if (!gAllowedData.fits (blocks) || !ufsRangeFitsRead10 (gAllowedData.first, blocks)) reason = "the macos partition is smaller than the store";
   else {
@@ -1148,9 +1150,9 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   return ok;
 }
 
-// The root start's outcome, decided once (rootDecide): 1 the macos partition is found, -1 it never will be (the start failed, or
-// native-ufs-root=0). Published as the IOResources property NativeUfsRoot, which NativeRamBlock's Data disk waits for before
-// opening its store; *why: the root start's failure (nullptr: native-ufs-root=0).
+// The root start's outcome, decided once (rootDecide): 1 the macos partition is found, -2 LUN 0 GPT is valid without
+// an internal macos partition (external USB root boot; firmware partitions stay read-only, macos_nvram stays available
+// for boot guard, and store data writes stay disabled), -1 the start failed or native-ufs-root=0.
 static volatile int gRootOutcome = 0;
 extern "C" int native_ufs_store_result (const char **why)
 {
@@ -1572,7 +1574,7 @@ static void perfLinkLine (void)
 }
 
 // ---- System sleep: the power tree (UniXNU-piano, native-ufs-suspend=1; RootPower.h has the sequence) ----------------------------
-// native-ufs-suspend=1 joins NativeUfs to the power tree once the macos partition is found (startRoot), so IOPMrootDomain takes it
+// native-ufs-suspend=1 joins NativeUfs to the power tree once LUN 0's GPT is parsed (startRoot; RootPower.h skips cache sync when no store is open),
 // to off before a system sleep and back on after; the Data disk (NativeRamBlock) joins as its power child, so it is held and synced
 // before the link goes down and released after the link is back. 0 (the default): not in the power tree at all, as before.
 static uint32_t gPowerArg = 0;
@@ -1818,8 +1820,7 @@ bool NativeUfs::start (IOService *provider)
   return started;
 }
 
-// Bring the controller up and find the macos partition, which holds the system disk's store (NativeRamBlock opens it and serves the
-// disk). Soft-fails (logs; the store never opens).
+// Bring the controller up and parse LUN 0's GPT (missing macos stays ready with store writes disabled). Soft-fails (logs; the store never opens).
 bool NativeUfs::startRoot (IOService *provider)
 {
   const char *why = "";
@@ -1846,9 +1847,16 @@ bool NativeUfs::startRoot (IOService *provider)
     return false;
   }
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
-  IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
+  if (gPowerArg) joinPower ();   // finish gPowerJoin before rootDecide() publishes NativeUfsRoot
+  if (layout.macos.first) {
+    IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
+  } else {
+    // External USB root boot: keep firmware partitions read-only and macos_nvram for boot guard, with store data writes disabled.
+    native_ufs_root_failure = why;
+    rootDecide (external_root::kUfsRootNoMacos);
+    IOLog ("NativeUfs: no internal %s partition; staying ready with store data writes disabled\n", kMacosName);
+  }
   IOLog ("NativeUfs: boot guard partition %s: LBA %llu..%llu\n", BOOT_GUARD_PART_NAME, layout.nvram.first, layout.nvram.last);
-  if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1
   return true;
 }
 
