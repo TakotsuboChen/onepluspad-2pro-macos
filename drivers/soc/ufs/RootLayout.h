@@ -45,9 +45,9 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the Apple APFS partition named "macos" in LUN 0's primary GPT (4096-byte sectors). Read-only. Fails, with the reason in
-// *why, when the GPT is unusable or there is no such partition (a tablet with the separate system and Data partitions of earlier
-// versions has none: it installs anew).
+// Parse LUN 0's primary GPT (4096-byte sectors), read-only. A valid GPT without an internal "macos" partition
+// succeeds with layout->macos zeroed and *why = "no macos partition", so NativeUfs stays ready for firmware reads and
+// macos_nvram while store data writes stay disabled (e.g. external USB root boot).
 static bool findStoreLayout (StoreLayout *layout, const char **why)
 {
   rootStage ("GPT header");
@@ -135,11 +135,11 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
     }
     layout->macos = { entryFirst, entryLast };
   }
+  if (nvrams != 1) layout->nvram = {};
   if (!layout->macos.first) {
     *why = "no macos partition";
-    return false;
+    return true;
   }
-  if (nvrams != 1) layout->nvram = {};
   gRootDiagnostic.first = layout->macos.first;
   gRootDiagnostic.last = layout->macos.last;
   return true;
