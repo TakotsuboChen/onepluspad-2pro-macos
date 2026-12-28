@@ -21,11 +21,16 @@ namespace sm8750usbhost {
 
 // ------------------------------------------------------------------------------------------------------------- helpers
 // Poll pa until (value & mask) == want, every stepUs, for at most timeoutUs; *waited gets the time spent. True when it matched.
-template <class Hal> bool waitBits(Hal &h, uint64_t pa, uint32_t mask, uint32_t want, uint32_t timeoutUs, uint32_t stepUs, uint32_t *waited)
+template <class Hal> bool waitBits(Hal &h, uint64_t pa, uint32_t mask, uint32_t want, uint32_t timeoutUs, uint32_t stepUs, uint32_t *waited, bool abortOnAllOnes = false)
 {
   uint32_t t = 0;
   for (;;) {
-    if ((h.rd(pa) & mask) == want) {
+    const uint32_t v = h.rd(pa);
+    if (abortOnAllOnes && v == 0xffffffffu) {
+      if (waited) *waited = t;
+      return false;
+    }
+    if ((v & mask) == want) {
       if (waited) *waited = t;
       return true;
     }

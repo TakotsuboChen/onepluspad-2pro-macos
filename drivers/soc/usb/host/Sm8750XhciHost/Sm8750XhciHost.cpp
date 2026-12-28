@@ -3,10 +3,9 @@
 // (path **A2** of docs/drivers/usb-host.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
 // instance field and exactly five behavioural overrides of the 427 virtual slots:
 //
-//   slot 260  the highest power state a power domain allows: off, once, when the domain comes back from a system sleep. The
-//             controller's saved state does not survive one (the event ring's restored write pointer has a wrong upper half),
-//             and this is how AppleUSBXHCIPCI starts a controller afresh that cannot sleep: the slots of the old session are
-//             discarded, reset() follows, and the ports enumerate their devices again.
+//   slot 260  the highest power state a power domain allows: off on wake from sleep unless Sm8750UsbHost proved U3 +
+//             CSS/CRS retained controller state without power loss (kRetainedProp on Sm8750UsbHostNub). Without that
+//             property, slots are discarded and reset() runs as before so a lost event ring cannot be reused.
 //   slot 292  the desired/default power state: always on (3) for a bounded host session. Once the root ports exist, Apple's family
 //             leaves the controller's power to them, and an idle port would let it fall to off; what wakes it on Apple's hardware
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
@@ -34,6 +33,7 @@
 // the nub, because its only personality's provider class is Sm8750UsbHostNub.
 #include "OriginalUsbXhciABI.h"
 #include "Reg64.h"
+#include "../common/XhciSleepProp.h"
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
@@ -76,10 +76,13 @@ class Sm8750XhciHost : public AppleUSBXHCI {
   OSDeclareDefaultStructors(Sm8750XhciHost)
 
 public:
-  // Slot 260: a controller still in its sleep state (1) while the domain has power again has lost its state.
+  // Slot 260: a controller still in its sleep state (1) while the domain has power again has lost its state unless
+  // Sm8750UsbHost proved U3 + CSS/CRS survived without power loss (kRetainedProp on Sm8750UsbHostNub).
   unsigned long maxCapabilityForDomainState(IOPMPowerFlags domain) override
   {
-    if ((domain & kIOPMPowerOn) && getPowerState() == 1) return 0;
+    IOService *provider = getProvider();
+    OSBoolean *retained = provider ? OSDynamicCast(OSBoolean, provider->getProperty(sm8750usbhost::kRetainedProp)) : nullptr;
+    if (!sm8750usbhost::shouldRetainOnWake((domain & kIOPMPowerOn) != 0, getPowerState(), retained && retained->isTrue())) return 0;
     return AppleUSBXHCI::maxCapabilityForDomainState(domain);
   }
 
