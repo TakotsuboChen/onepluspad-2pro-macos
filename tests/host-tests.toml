@@ -1018,6 +1018,11 @@ paths = ["tests/image/test_macos_release.py", "image/macos_release.py", "pins/ke
 run = "python3 tests/image/test_macos_release.py"
 
 [[test]]
+name = "external-disk"
+paths = ["tests/image/test_external_disk.py", "image/system_disk.py"]
+run = "python3 tests/image/test_external_disk.py"
+
+[[test]]
 name = "system-update"
 paths = ["tests/image/test_system_update.py", "image/system_disk.py", "image/apfs-tools/scripts/apfs-add-volumes.py"]
 run = "python3 tests/image/test_system_update.py"
