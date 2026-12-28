@@ -32,6 +32,7 @@
 #include "Usbss.h"
 #include "UsbDomain.h"
 #include "UsbHandoff.h"           // Sm8750Dwc3's side of the hand-off
+#include "UsbHostSleep.h"
 #include "XhciHost.h"
 #include <Sm8750PowerContract.h>
 #include <Sm8750UsbcContract.h>   // ErhaiPower's connector status
@@ -87,19 +88,52 @@ struct Page {
 constexpr unsigned kMaxPages = 32;
 Page gPages[kMaxPages];
 unsigned gPageCount;
+IOLock *gPageLock;
+volatile bool gPanicking;
 
 uintptr_t pageVa(uint64_t pa)
 {
   const uint64_t base = pa & ~0xfffull;
-  for (unsigned i = 0; i < gPageCount; ++i)
+  const unsigned seen = __atomic_load_n(&gPageCount, __ATOMIC_ACQUIRE);
+  for (unsigned i = 0; i < seen; ++i)
     if (gPages[i].pa == base) return gPages[i].va;
-  if (gPageCount == kMaxPages) return 0;
+  if (__atomic_load_n(&gPanicking, __ATOMIC_ACQUIRE) || !gPageLock) return 0;
+  IOLockLock(gPageLock);
+  const unsigned count = __atomic_load_n(&gPageCount, __ATOMIC_RELAXED);
+  for (unsigned i = 0; i < count; ++i) {
+    if (gPages[i].pa == base) {
+      const uintptr_t va = gPages[i].va;
+      IOLockUnlock(gPageLock);
+      return va;
+    }
+  }
+  if (count == kMaxPages) {
+    IOLockUnlock(gPageLock);
+    return 0;
+  }
   IODeviceMemory *m = IODeviceMemory::withRange(base, 0x1000);
   IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
   if (m) m->release();
-  if (!map) return 0;
-  gPages[gPageCount] = {base, map, uintptr_t(map->getVirtualAddress())};
-  return gPages[gPageCount++].va;
+  if (!map) {
+    IOLockUnlock(gPageLock);
+    return 0;
+  }
+  const uintptr_t va = uintptr_t(map->getVirtualAddress());
+  gPages[count] = {base, map, va};
+  __atomic_store_n(&gPageCount, count + 1, __ATOMIC_RELEASE);
+  IOLockUnlock(gPageLock);
+  return va;
+}
+
+bool gSleepPagesReady;
+
+bool preMapSleepPages()
+{
+  // Map all fixed GCC/TCSR pages read or written by UsbSleep.h before PostResume can run.
+  return pageVa(sm8750hw::kGcc + sm8750hw::kGccUsb30Gdsc) &&
+         pageVa(sm8750hw::kGcc + sm8750hw::kGccUsb3PhyGdsc) &&
+         pageVa(sm8750hw::kTcsrUsb2ClkRef) &&
+         pageVa(sm8750hw::kTcsrUsb3ClkRef);
 }
 
 uint32_t load(uint64_t pa)
@@ -175,6 +209,16 @@ struct KernelHal {
 };
 KernelHal gHal;
 ComboPhy<KernelHal> gPhy(gHal);
+struct HostPowerHal {
+  uint32_t gcc(uint32_t off) { return load(sm8750hw::kGcc + off); }
+  void gccWrite(uint32_t off, uint32_t v) { store(sm8750hw::kGcc + off, v); }
+  uint32_t tcsrUsb2() { return load(sm8750hw::kTcsrUsb2ClkRef); }
+  void tcsrUsb2Write(uint32_t v) { store(sm8750hw::kTcsrUsb2ClkRef, v); }
+  uint32_t tcsrUsb3() { return load(sm8750hw::kTcsrUsb3ClkRef); }
+  void tcsrUsb3Write(uint32_t v) { store(sm8750hw::kTcsrUsb3ClkRef, v); }
+  void udelay(unsigned us) { IODelay(us); }
+};
+HostPowerHal gPowerHal;
 
 bool KernelHal::voteRail(const char *name, uint32_t mv)
 {
@@ -479,7 +523,8 @@ unsigned usbDevices(uint32_t *vidPid)
 }
 
 // ---- the hand-off's trace across a reset (HostTrace.h): PMIC SDAM2, the PMIC's PON log, the next boot's report
-constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
+constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction",
+                     *kWakeAction = "IOPlatformWakeAction";
 struct TraceStore {
   bool panicking = false;   // set by the panic action: from then on a write never waits on the SPMI lock past 2 ms
   void operator()(unsigned off, uint8_t v) const
@@ -654,6 +699,8 @@ bool appleUp()
   }
   // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
   gNub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
+  // Fail closed on wake unless hostSleepOn() proves U3 + CSS/CRS survived without power loss.
+  gNub->setProperty(kRetainedProp, kOSBooleanFalse);
   gNub->registerService();
   for (unsigned i = 0; i < 100 && !gAppleXhci; ++i) {
     IOSleep(100);
@@ -737,9 +784,9 @@ void appleDown(const Xhci &x)
 // --------------------------------------------------------------------------------------------------------------- the port
 struct Port {
   IOSimpleLock *lock;
-  PortPins pins;               // under the lock, as the next three
+  PortPins pins;               // under the lock, as the next two
   bool answer;                 // the firmware waits for the switches
-  bool asleep, sleepPending;   // sleepPending: the power tree waits for the thread's answer
+  HostPmState pm;              // serialized sleep/wake state machine under lock
   volatile bool stale;         // the port changed since the pass began
   sm8750irq::Waiter wake;
   void (*display)(void *context, const Sm8750PortDisplay *port);
@@ -833,8 +880,10 @@ bool sharedDomain()
 struct LiveHost {
   bool active = false;
   bool usb3 = false;   // on the combo PHY's USB 3 half as well
+  bool powerChildAdded = false;
   SwitchResult sw;
   Xhci x;
+  HostSleepOffResult sleepOff;
   uint64_t start = 0;
   unsigned sessions = 0;
   bool returned = true;   // the last one's controller runs the gadget again
@@ -893,6 +942,8 @@ void liveDown(LiveHost &h)
 {
   if (!h.active) return;
   h.active = false;
+  h.powerChildAdded = false;
+  if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
   traceStep(trace::kReturn);
   note("host session %u ends after %llu s", h.sessions, (unsigned long long)((nowMs() - h.start) / 1000));
   appleLine(h.x, "at the end");
@@ -931,7 +982,14 @@ Start hostStart(IOService *self, int vbus, int orientation)
     traceStep(trace::kReleased);
     failure = liveUp(gLive, orientation);
   }
-  if (!failure) return Start::host;
+  if (!failure) {
+    if (gAppleXhci) {
+      const IOReturn pm = self->addPowerChild(gAppleXhci);
+      gLive.powerChildAdded = pm == kIOReturnSuccess;
+      if (!gLive.powerChildAdded) note("power: addPowerChild(Sm8750XhciHost) failed (%#x); wake will cold-reset", pm);
+    }
+    return Start::host;
+  }
   const char *role = giveBack() ? "device" : "no role";
   note("host session %u FAILED: %s; %s", gLive.sessions, failure, role);
   publishLoan(self, "failed", role);
@@ -979,6 +1037,21 @@ void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortP
   self->setProperty("sm8750-usbhost-port", line);
 }
 
+// Shared resume path for IOPlatformWakeAction (PostResume, before WillPowerOn/kOn) and portThread fallback.
+void hostResumeAfterSleep(IOService *self, bool preResume)
+{
+  const HostSleepOnResult on = hostSleepOn(gHal, gLive.x, gPowerHal, gLive.sleepOff);
+  const bool retain = on.retained && gLive.powerChildAdded;
+  if (gNub) gNub->setProperty(kRetainedProp, retain ? kOSBooleanTrue : kOSBooleanFalse);
+  note("host sleep wake (%s): clocks %u collapsed %u restored %u retained %u USBSTS %08x%s%s",
+       preResume ? "PostResume" : "kOn", on.clocksOn, on.usb30WasCollapsed, on.restored, retain,
+       on.usbsts, on.why[0] ? ": " : "", on.why);
+  IOSimpleLockLock(gPort.lock);
+  const bool ack = preResume ? gPort.pm.finishPreResume(on.clocksOn) : gPort.pm.finishResume(on.clocksOn);
+  IOSimpleLockUnlock(gPort.lock);
+  if (ack) self->acknowledgeSetPowerState();
+}
+
 // Runs for the rest of the boot. A pass takes the facts, then sets the switch, then the display, then the USB session, whose start and
 // stop take seconds: a display never waits for one that has not begun.
 void portThread(IOService *self)
@@ -992,24 +1065,59 @@ void portThread(IOService *self)
     const uint32_t seen = gPort.wake.now();
     __atomic_store_n(&gPort.stale, false, __ATOMIC_RELEASE);
     IOSimpleLockLock(gPort.lock);
-    const bool asleep = gPort.asleep, sleeping = gPort.sleepPending;
-    gPort.sleepPending = false;
+    const HostPmState::Action pmAction = gPort.pm.nextAction();
+    const bool asleep = gPort.pm.asleep;
+    const bool pmFailed = gPort.pm.failed;
     IOSimpleLockUnlock(gPort.lock);
 
+    if (pmAction == HostPmState::Action::resume) {
+      hostResumeAfterSleep(self, false);
+      continue;
+    }
+
     const PortPins pins = portSwitch();
-    const Sm8750PortDisplay shown = pins.display(!asleep);
+    const Sm8750PortDisplay shown = pins.display(!asleep && !pmFailed);
+    IOSimpleLockLock(gPort.lock);
+    const bool mmioOk = gPort.pm.mmioAllowed();
+    IOSimpleLockUnlock(gPort.lock);
     // A display on lanes a USB 3 session has, or on the other side of the plug: the session ends first, and begins again without them.
-    if (gLive.usb3 && shown.awake && shown.lanes && !gPhy.fits(shown.lanes == 4, shown.orientation == 1)) {
+    if (mmioOk && gLive.usb3 && shown.awake && shown.lanes && !gPhy.fits(shown.lanes == 4, shown.orientation == 1)) {
       session.done(PortSession::Step::stop, hostStop(self, "the display's lanes"));
       session.later(nowMs());
     }
-    if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
-    if (sleeping) {
+    if (!pmFailed) {
+      if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
+    }
+    if (pmAction == HostPmState::Action::suspend) {
+      const bool suspendHost = gLive.active && gLive.powerChildAdded && gSleepPagesReady;
+      bool hostSuspended = false;
+      if (suspendHost) {
+        if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
+        gLive.sleepOff = hostSleepOff(gHal, gLive.x, gPowerHal);
+        hostSuspended = gLive.sleepOff.clocksGated || gLive.sleepOff.saved;
+        note("host sleep off: u3 %u (%u ports) halted %u saved %u clocksGated %u USBSTS %08x%s%s",
+             gLive.sleepOff.u3Ok, gLive.sleepOff.portsChecked, gLive.sleepOff.halted, gLive.sleepOff.saved,
+             gLive.sleepOff.clocksGated, gLive.sleepOff.usbsts, gLive.sleepOff.why[0] ? ": " : "", gLive.sleepOff.why);
+      } else if (gLive.active) {
+        if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
+        note("host sleep off: skipped (%s); wake will cold-reset",
+             !gSleepPagesReady ? "sleep MMIO pages unavailable" : "addPowerChild failed");
+      }
       session.barred = false;   // a start that failed on the way to sleep says nothing about the connection
-      self->acknowledgeSetPowerState();
+      IOSimpleLockLock(gPort.lock);
+      const bool ack = gPort.pm.finishSuspend(hostSuspended);
+      IOSimpleLockUnlock(gPort.lock);
+      if (ack) self->acknowledgeSetPowerState();
+      continue;
+    }
+    if (pmAction == HostPmState::Action::ackOnly) {
+      IOSimpleLockLock(gPort.lock);
+      const bool ack = gPort.pm.consumeAck();
+      IOSimpleLockUnlock(gPort.lock);
+      if (ack) self->acknowledgeSetPowerState();
     }
 
-    if (!asleep && !sm8750_port_stale()) {
+    if (mmioOk && !sm8750_port_stale()) {
       const uint64_t now = nowMs();
       Sm8750UsbcObservation observed = {};
       sm8750_usbc_observation(&observed);
@@ -1030,12 +1138,15 @@ void portThread(IOService *self)
       portLine(self, status, pins, session.hosting);
     }
 
-    // The start of an attached device, sampled for the trace.
-    while (gLive.active && gPort.wake.now() == seen && nowMs() < gTraceFastUntil && (gTrace.step & trace::kStepMask) < trace::kDevice) {
+    // The start of an attached device, sampled for the trace only while clocks are guaranteed on.
+    while (mmioOk && gLive.active && gPort.wake.now() == seen && nowMs() < gTraceFastUntil && (gTrace.step & trace::kStepMask) < trace::kDevice) {
       traceSample(gLive.x);
       gPort.wake.wait(seen, 20);
     }
-    portWait(seen, asleep ? 0 : session.deadline());
+    IOSimpleLockLock(gPort.lock);
+    const bool waitAsleep = gPort.pm.asleep || gPort.pm.failed;
+    IOSimpleLockUnlock(gPort.lock);
+    portWait(seen, waitAsleep ? 0 : session.deadline());
   }
 }
 
@@ -1082,12 +1193,24 @@ IOReturn Sm8750UsbHost::callPlatformFunction(const OSSymbol *functionName, bool 
                                             void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo(kPanicAction)) {
+    __atomic_store_n(&gPanicking, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gTrace.write.panicking, true, __ATOMIC_RELEASE);
     gTrace.mark(trace::kPanicked);
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo(kHaltRestartAction)) {
     gTrace.mark(trace::kHalted);
+    return kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo(kWakeAction)) {
+    if (!gPort.lock) return kIOReturnSuccess;
+    IOSimpleLockLock(gPort.lock);
+    const bool run = gPort.pm.beginPreResume();
+    IOSimpleLockUnlock(gPort.lock);
+    if (run) {
+      hostResumeAfterSleep(this, true);
+      portKick(false);
+    }
     return kIOReturnSuccess;
   }
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -1103,20 +1226,36 @@ IOService *Sm8750UsbHost::probe(IOService *provider, SInt32 *score)
 bool Sm8750UsbHost::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  IOLock *pageLock = IOLockAlloc();
+  if (!pageLock) return false;
+  gPageLock = pageLock;
   IOSimpleLock *lock = IOSimpleLockAlloc();
-  if (!lock) return false;
+  if (!lock) {
+    IOLockFree(pageLock);
+    gPageLock = nullptr;
+    return false;
+  }
   gPort.lock = lock;
+  gSleepPagesReady = preMapSleepPages();
+  if (!gSleepPagesReady) note("power: failed to pre-map GCC/TCSR sleep pages; s2idle host retain disabled");
   setProperty(kPanicAction, 1000, 32);
   setProperty(kHaltRestartAction, 1000, 32);
+  setProperty(kWakeAction, kWakeActionPriority, 32);
   thread_t t = nullptr;
-  if (kernel_thread_start(&Sm8750UsbHost::thread, this, &t) != KERN_SUCCESS) return false;
+  if (kernel_thread_start(&Sm8750UsbHost::thread, this, &t) != KERN_SUCCESS) {
+    IOSimpleLockFree(lock);
+    gPort.lock = nullptr;
+    IOLockFree(pageLock);
+    gPageLock = nullptr;
+    return false;
+  }
   thread_deallocate(t);
   sm8750power::join(this);
   if (OSDictionary *usb = serviceMatching("Sm8750Dwc3")) {
     addMatchingNotification(gIOPublishNotification, usb, usbPublished, this);
     usb->release();
   }
-  registerService();   // installs the two actions
+  registerService();   // installs the panic, halt/restart, and wake actions
   return true;
 }
 
@@ -1127,18 +1266,18 @@ bool Sm8750UsbHost::usbPublished(void *self, void *, IOService *usb, IONotifier 
   return true;
 }
 
-// The display lets go of the port's PHY before the system sleeps. The thread may be in a session's start or stop.
+// The display lets go of the port's PHY before the system sleeps; an active host session suspends in U3 via CSS/CRS.
 IOReturn Sm8750UsbHost::setPowerState(unsigned long state, IOService *)
 {
   constexpr IOReturn kWorstUs = 30000000;
   const bool asleep = state == sm8750power::kOff;
+  bool wait = false;
   IOSimpleLockLock(gPort.lock);
-  const bool changed = asleep != gPort.asleep;
-  gPort.asleep = asleep;
-  if (changed) gPort.sleepPending = asleep;
+  const bool changed = asleep != gPort.pm.asleep;
+  if (changed) wait = asleep ? gPort.pm.requestOff() : gPort.pm.requestOn();
   IOSimpleLockUnlock(gPort.lock);
   if (changed) portKick(true);
-  return changed && asleep ? kWorstUs : sm8750power::kAckNow;
+  return wait ? kWorstUs : sm8750power::kAckNow;
 }
 
 void Sm8750UsbHost::thread(void *self, wait_result_t)
