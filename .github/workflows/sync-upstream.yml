@@ -44,13 +44,13 @@ jobs:
           notify() {
             local reason="$1"
             local detail="$2"
-            local upstream_dev="$3"
+            local upstream_main="$3"
             local body
             body=$(cat <<EOF
           自动同步上游 \`yzddmr6/onepluspad-2pro-macos\` 时暂停，未修改 \`${TARGET_BRANCH}\` 分支。
 
           - **原因**：${reason}
-          - **上游 \`dev\`**：\`${upstream_dev}\`
+          - **上游 \`main\`**：\`${upstream_main}\`
           - **运行记录**：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
 
           ### 详情
@@ -63,7 +63,7 @@ jobs:
           git fetch origin
           git checkout main && git merge --ff-only origin/main
           git checkout dev && git merge --ff-only origin/dev
-          git checkout ${TARGET_BRANCH} && git rebase origin/dev
+          git checkout ${TARGET_BRANCH} && git rebase origin/main
           \`\`\`
           EOF
           )
@@ -80,7 +80,7 @@ jobs:
           git fetch --no-tags upstream main dev
           git fetch --no-tags origin main dev "$TARGET_BRANCH"
 
-          UPSTREAM_DEV=$(git rev-parse upstream/dev)
+          UPSTREAM_MAIN=$(git rev-parse upstream/main)
           OLD_EXT=$(git rev-parse "origin/${TARGET_BRANCH}")
 
           # 1. Fast-forward main and dev mirrors only (never force-push mirrors).
@@ -90,31 +90,31 @@ jobs:
             if [ "$up" != "$cur" ]; then
               if git merge-base --is-ancestor "$cur" "$up"; then
                 if ! out=$(git push origin "${up}:refs/heads/${br}" 2>&1); then
-                  notify "无法推送镜像分支 ${br}（可能涉及 .github/workflows 变更需人工推送）" "$out" "$UPSTREAM_DEV"
+                  notify "无法推送镜像分支 ${br}（可能涉及 .github/workflows 变更需人工推送）" "$out" "$UPSTREAM_MAIN"
                   echo "status=failed_mirror_${br}" >> "$GITHUB_OUTPUT"
                   exit 0
                 fi
                 echo "Fast-forwarded ${br}: ${cur:0:8} -> ${up:0:8}"
               else
-                notify "上游 ${br} 历史发生改写，无法 fast-forward" "origin/${br}=${cur} upstream/${br}=${up}" "$UPSTREAM_DEV"
+                notify "上游 ${br} 历史发生改写，无法 fast-forward" "origin/${br}=${cur} upstream/${br}=${up}" "$UPSTREAM_MAIN"
                 echo "status=diverged_${br}" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             fi
           done
 
-          # 2. Skip rebase if target branch already includes latest upstream/dev.
-          if git merge-base --is-ancestor "$UPSTREAM_DEV" "$OLD_EXT"; then
-            echo "${TARGET_BRANCH} (${OLD_EXT:0:8}) already includes upstream/dev (${UPSTREAM_DEV:0:8}); nothing to do."
+          # 2. Official releases only: skip rebase if target branch already includes latest upstream/main.
+          if git merge-base --is-ancestor "$UPSTREAM_MAIN" "$OLD_EXT"; then
+            echo "${TARGET_BRANCH} (${OLD_EXT:0:8}) already includes upstream/main (${UPSTREAM_MAIN:0:8}); nothing to do."
             echo "status=up_to_date" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 3. Trial rebase onto upstream/dev on a scratch branch.
+          # 3. Trial rebase onto upstream/main (official release branch) on a scratch branch.
           git checkout -B tmp-sync "$OLD_EXT"
-          if ! out=$(git rebase "$UPSTREAM_DEV" 2>&1); then
+          if ! out=$(git rebase "$UPSTREAM_MAIN" 2>&1); then
             git rebase --abort || true
-            notify "rebase ${TARGET_BRANCH} 到 upstream/dev 产生冲突" "$out" "$UPSTREAM_DEV"
+            notify "rebase ${TARGET_BRANCH} 到 upstream/main 产生冲突" "$out" "$UPSTREAM_MAIN"
             echo "status=conflict" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -124,7 +124,7 @@ jobs:
             || ! grep -q "docs/EXTERNAL_NVME.md" README.md \
             || ! grep -q "docs/EXTERNAL_NVME.md" README.en.md \
             || [ ! -f .github/workflows/sync-upstream.yml ]; then
-            notify "rebase 后检测到本仓库独特说明或工作流缺失" "missing EXTERNAL_NVME.md marker in READMEs or sync-upstream.yml" "$UPSTREAM_DEV"
+            notify "rebase 后检测到本仓库独特说明或工作流缺失" "missing EXTERNAL_NVME.md marker in READMEs or sync-upstream.yml" "$UPSTREAM_MAIN"
             echo "status=marker_missing" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -162,7 +162,7 @@ jobs:
               -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/root_publication.cpp -o "$OUT/t_root"
             "$OUT/t_root"
           } 2>&1); then
-            notify "rebase 成功但外置 NVMe 宿主单测失败" "$(echo "$out" | tail -n 80)" "$UPSTREAM_DEV"
+            notify "rebase 成功但外置 NVMe 宿主单测失败" "$(echo "$out" | tail -n 80)" "$UPSTREAM_MAIN"
             echo "status=tests_failed" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -171,15 +171,15 @@ jobs:
           # requires a PAT with workflows write permission (SYNC_TOKEN); default GITHUB_TOKEN only notifies.
           NEW_EXT=$(git rev-parse HEAD)
           if [ "$HAS_SYNC_TOKEN" != "true" ]; then
-            notify "试 rebase 与 5 项宿主单测全部通过，但未配置 SYNC_TOKEN，未自动强推含工作流的分支（本地执行下方命令即可完成同步，或添加含 Workflows 写权限的 SYNC_TOKEN Secret）" "rebased=${NEW_EXT} onto upstream/dev=${UPSTREAM_DEV}" "$UPSTREAM_DEV"
+            notify "试 rebase 与 5 项宿主单测全部通过，但未配置 SYNC_TOKEN，未自动强推含工作流的分支（本地执行下方命令即可完成同步，或添加含 Workflows 写权限的 SYNC_TOKEN Secret）" "rebased=${NEW_EXT} onto upstream/main=${UPSTREAM_MAIN}" "$UPSTREAM_MAIN"
             echo "status=ready_manual_push" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! out=$(git push "--force-with-lease=${TARGET_BRANCH}:${OLD_EXT}" origin "HEAD:refs/heads/${TARGET_BRANCH}" 2>&1); then
-            notify "推送 ${TARGET_BRANCH} 失败（请检查 SYNC_TOKEN 权限或分支保护）" "$out" "$UPSTREAM_DEV"
+            notify "推送 ${TARGET_BRANCH} 失败（请检查 SYNC_TOKEN 权限或分支保护）" "$out" "$UPSTREAM_MAIN"
             echo "status=push_failed" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "Rebased ${TARGET_BRANCH}: ${OLD_EXT:0:8} -> ${NEW_EXT:0:8} onto upstream/dev (${UPSTREAM_DEV:0:8})"
+          echo "Rebased ${TARGET_BRANCH}: ${OLD_EXT:0:8} -> ${NEW_EXT:0:8} onto upstream/main (${UPSTREAM_MAIN:0:8})"
           echo "status=synced" >> "$GITHUB_OUTPUT"

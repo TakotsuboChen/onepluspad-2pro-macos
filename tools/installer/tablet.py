@@ -52,7 +52,7 @@ ENV = ('Image', 'initramfs.img', 'erhai.dtb', 'cmdline')
 SAVED_FILES = ('identity/IDENTITY.BIN', 'sensors/erhai-sensors.pack', 'kept/unixnu.toml')
 MIN_BATTERY = 30
 MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
-RELEASES_API = 'https://api.github.com/repos/yzddmr6/onepluspad-2pro-macos/releases'
+RELEASES_API = 'https://api.github.com/repos/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases'
 # Linux sends a SYN at 0, 1, 3 and 7 s (initial RTO 1 s, RFC 6298 2.1, doubled each time): four tries.
 RELEASE_TIMEOUT = 15
 # Language, locale and time zone of each region the installer offers; the Wi-Fi country code is the locale's region.
@@ -95,7 +95,7 @@ def parse_version(text):
 
 
 def latest_release(releases_url=RELEASES_API):
-    """Newest non-draft release from the GitHub Releases list (/releases/latest skips the pre-releases before 1.0.0)
+    """Newest non-draft, non-prerelease official release from the GitHub Releases list
     that publishes both PREBUILT-SHA256SUMS and installer.img, or None."""
     request = urllib.request.Request(
         releases_url,
@@ -104,8 +104,8 @@ def latest_release(releases_url=RELEASES_API):
     with urllib.request.urlopen(request, timeout=RELEASE_TIMEOUT) as response:
         entries = json.loads(response.read().decode('utf-8'))
     best = None
-    for entry in entries if isinstance(entries, list) else ():
-        if not isinstance(entry, dict) or entry.get('draft'):
+    for entry in entries if isinstance(entry, list) else ():
+        if not isinstance(entry, dict) or entry.get('draft') or entry.get('prerelease'):
             continue
         tag = entry.get('tag_name') or ''
         parsed = parse_version(tag)
