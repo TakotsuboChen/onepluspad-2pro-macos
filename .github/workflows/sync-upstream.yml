@@ -126,7 +126,7 @@ jobs:
           NEW_EXT=$(git rev-parse HEAD)
           NEED_RELEASE=false
           if [ -n "$UP_TAG" ]; then
-            if ! gh release list --limit 100 --json body --jq '.[].body' | grep -q "\`${UP_TAG}\`"; then
+            if ! gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '[.[] | select(.draft | not) | .body // ""] | join("\n")' | grep -qF "\`${UP_TAG}\`"; then
               NEED_RELEASE=true
             fi
           fi
@@ -188,3 +188,4 @@ jobs:
       publish: true
     secrets:
       SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+      PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}

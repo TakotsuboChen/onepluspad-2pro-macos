@@ -14,10 +14,10 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-import urllib.request
 
 REPO = Path(__file__).resolve().parents[2]
 UPSTREAM_RELEASES = 'https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download'
+FORK_SLUG = b'TakotsuboChen/onepluspad-2pro-macos-external-nvme'
 PRIVACY_REGEXES = (
     re.compile(rb'(?<!/var)/(?:home|Users)/[A-Za-z0-9._-]+/'),
     re.compile(rb'\b192\.168\.\d{1,3}\.\d{1,3}\b'),
@@ -37,8 +37,6 @@ def download(url, dest):
 
 def replace_kernel_kexts(upstream_zst, fork_kexts, out_zst):
     replace_prefixes = (
-        'native-kexts/NativeUfs/',
-        'native-kexts/NativeUfs.json',
         'persistent-kexts/NativeUfs/',
         'persistent-kexts/NativeUfs.json',
         'native-kexts/NativeRamBlock/',
@@ -99,10 +97,7 @@ def scan_privacy(dist):
     for f in sorted(dist.iterdir()):
         if not f.is_file():
             continue
-        if f.name.endswith('.tar.zst'):
-            data = subprocess.check_output(['tar', '--zstd', '-xOf', str(f)])
-        else:
-            data = f.read_bytes()
+        data = subprocess.check_output(['tar', '--zstd', '-xOf', str(f)]) if f.name.endswith('.tar.zst') else f.read_bytes()
         for rx in PRIVACY_REGEXES:
             m = rx.search(data)
             if m:
@@ -113,8 +108,7 @@ def scan_privacy(dist):
         for f in sorted(dist.iterdir()):
             if f.is_file():
                 blob = subprocess.check_output(['tar', '--zstd', '-xOf', str(f)]) if f.name.endswith('.tar.zst') else f.read_bytes()
-                m = erx.search(blob)
-                if m:
+                if erx.search(blob):
                     hits.append((f.name, 'secret-pattern'))
     if hits:
         raise SystemExit(f'Privacy scan failed: {hits}')
@@ -163,6 +157,8 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
 
     pb = runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))
+    build_mod = runpy.run_path(str(REPO / 'tools/build'))
+    inst_mod = runpy.run_path(str(REPO / 'tools/installer-build'))
     base = f'{UPSTREAM_RELEASES}/{args.upstream_tag}'
     up_dir = work / 'upstream'
     shutil.rmtree(up_dir, ignore_errors=True)
@@ -191,6 +187,13 @@ def main():
 
     manifest = json.loads((up_dir / 'prebuilt-manifest.json').read_text())
     manifest['version'] = version
+    dvers = build_mod['driver_versions']()
+    comps = manifest.setdefault('components', {})
+    drvs = comps.setdefault('drivers', {})
+    for group in ('power', 'storage', 'usb'):
+        if group in dvers:
+            drvs[group] = dvers[group]
+    comps['installer'] = inst_mod['installer_version'](900)
     for role, filename in pb['ARCHIVE_NAMES'].items():
         path = dist / filename
         manifest['archives'][role] = {
@@ -211,6 +214,12 @@ def main():
     inst_out = work / 'ram-installer'
     subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs,
                     '--output', inst_out, '--prebuilt-sums', dist / 'PREBUILT-SHA256SUMS'], check=True, env=env)
+    ui_bin = inst_out / 'ui/erhai-installer-ui'
+    if ui_bin.is_file():
+        blob = ui_bin.read_bytes()
+        if FORK_SLUG not in blob or b'install-external' not in blob:
+            raise SystemExit('Built erhai-installer-ui missing fork slug or install-external string!')
+        print('erhai-installer-ui check: fork URL + install-external PRESENT')
     shutil.copyfile(inst_out / 'installer.img', dist / 'installer.img')
     (dist / 'PREBUILT-SHA256SUMS').write_text(
         sums_lines + f'{sha256_file(dist / "installer.img")}  installer.img\n'

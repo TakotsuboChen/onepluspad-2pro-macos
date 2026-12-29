@@ -18,6 +18,8 @@ on:
     secrets:
       SYNC_TOKEN:
         required: false
+      PRIVACY_DENY_REGEX:
+        required: false
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -50,6 +52,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      container: ${{ steps.ver.outputs.container }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,7 +65,7 @@ jobs:
           REQ_VER: ${{ inputs.version }}
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess
+          import json, os, re, subprocess, tomllib
           def parse(v):
               m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', v.strip())
               if not m:
@@ -82,34 +85,41 @@ jobs:
                   cand = (cand[0], cand[1], cand[2] + 1)
           ver = f'{cand[0]}.{cand[1]}.{cand[2]}'
           tag = f'v{ver}'
-          print(f'Planned release: {tag} (upstream {up})')
+          pin = tomllib.loads(open('pins/kernel-build.lock.toml', 'rb').read().decode())['container']
+          container = f"{pin['registry']}:{pin['image'].split(':', 1)[1]}"
+          print(f'Planned release: {tag} (upstream {up}), container={container}')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f'version={ver}\ntag={tag}\n')
+              f.write(f'version={ver}\ntag={tag}\ncontainer={container}\n')
           PY
 
   build-kexts:
     needs: plan
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Select Xcode 26.1.x SDK (fallback default)
+          ref: external-usb-nvme
+      - name: Compile 6 modified kexts inside erhai-macos-build (no macos-26, no KDK)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER: ${{ needs.plan.outputs.container }}
         run: |
-          for app in /Applications/Xcode_26.1*.app /Applications/Xcode_26.2*.app; do
-            if [ -d "$app" ]; then
-              sudo xcode-select -s "$app/Contents/Developer"
-              break
-            fi
-          done
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-path
-      - name: Compile modified kext objects (no KDK)
-        run: |
-          python3 .github/scripts/build-fork-kexts.py \
-            --work "$RUNNER_TEMP/kext-work" \
-            --out "$RUNNER_TEMP/fork-kexts"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kext-work" "$RUNNER_TEMP/fork-kexts"
+          chmod 777 "$RUNNER_TEMP/kext-work" "$RUNNER_TEMP/fork-kexts"
+          docker pull "$CONTAINER"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GH_TOKEN \
+            -v "$GITHUB_WORKSPACE:/project:ro" \
+            -v "$RUNNER_TEMP/kext-work:/work" \
+            -v "$RUNNER_TEMP/fork-kexts:/out" \
+            "$CONTAINER" \
+            python3 /project/.github/scripts/build-fork-kexts.py --work /work --out /out
+          ls -lhR "$RUNNER_TEMP/fork-kexts"
       - uses: actions/upload-artifact@v4
         with:
           name: fork-kexts
@@ -125,15 +135,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: external-usb-nvme
       - uses: actions/download-artifact@v4
         with:
           name: fork-kexts
           path: ${{ runner.temp }}/fork-kexts
+      - name: Free runner disk space for installer-build
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+          free -h
       - name: Install host build tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq zstd curl git python3
       - name: Assemble and verify 7-asset release
+        env:
+          PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}
         run: |
           python3 .github/scripts/assemble-fork-release.py \
             --upstream-tag "${{ inputs.upstream_tag }}" \
@@ -166,4 +185,4 @@ jobs:
             --title "$TAG" \
             --notes "外置 USB-C NVMe 官方同构预编译发行版（基于上游 \`${UPSTREAM_TAG}\`）。
 
-          包含完整 7 个官方同构资产（含 \`installer.img\`、\`erhai-prebuilt-*.tar.zst\`、\`prebuilt-manifest.json\`、\`PREBUILT-SHA256SUMS\`），由 GitHub Actions 全云端构建并通过 \`verify_clean_prebuilt()\` 与隐私扫描门禁。"
+          包含完整 7 个官方同构资产（含 \`installer.img\`、\`erhai-prebuilt-*.tar.zst\`、\`prebuilt-manifest.json\`、\`PREBUILT-SHA256SUMS\`），由 GitHub Actions（\`ubuntu-latest\` + \`erhai-macos-build\` 容器，无 KDK）全云端构建，并通过 \`verify_clean_prebuilt()\` 与隐私扫描门禁。"
