@@ -1,4 +1,10 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+> [!IMPORTANT]
+> **外置 USB-C NVMe 软分叉说明**：本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的薄补丁栈软分叉（Fork）。
+> - 默认分支 **`external-usb-nvme`** 仅在上游 `dev` 之上叠加外置 USB-C NVMe 启动补丁栈；`main` 与 `dev` 严格快进镜像上游。
+> - 完整用法、与上游的差异、同步方法与当前限制（**`s2idle` 期间目前保持 5 V VBUS 供电，待机耗电高于内置 UFS 约 2%/晚；断电降功耗方案仍在独立实验分支验证**）请先阅读 **[`docs/EXTERNAL_NVME.md`](docs/EXTERNAL_NVME.md)**。
+> - 上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置硬盘启动；**外置启动相关问题请在[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/issues) 提交，不要发到上游官方仓库。**
+
 <div align="center">
 
 # 一加平板 2 Pro 运行原生 macOS

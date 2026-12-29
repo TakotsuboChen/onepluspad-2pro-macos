@@ -1,4 +1,10 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+> [!IMPORTANT]
+> **External USB-C NVMe Soft Fork**: This repository is a thin patch-stack fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos).
+> - The default branch **`external-usb-nvme`** carries only the external USB-C NVMe boot stack on top of upstream `dev`; `main` and `dev` strictly fast-forward mirror upstream.
+> - Read **[`docs/EXTERNAL_NVME.md`](docs/EXTERNAL_NVME.md)** first for usage, exact diff vs upstream, sync commands, and caveats (**`s2idle` currently keeps 5 V VBUS powered, so standby drain is higher than the ~2%/overnight internal UFS figure; a VBUS-cut sleep proxy is being validated separately**).
+> - Upstream declined external-drive booting in [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047); **please open external-NVMe issues in [this fork's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/issues), not upstream.**
+
 <div align="center">
 
 # Native macOS on the OnePlus Pad 2 Pro
