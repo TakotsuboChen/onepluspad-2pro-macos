@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Build and release prebuilt
+
+on:
+  workflow_call:
+    inputs:
+      upstream_tag:
+        required: true
+        type: string
+      version:
+        required: false
+        type: string
+        default: ''
+      publish:
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      SYNC_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Upstream official release tag (e.g. v1.0.1)
+        required: true
+        type: string
+      version:
+        description: Target fork release version (blank = match upstream or bump patch)
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: Publish GitHub Release (false = dry-run artifact only)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: release-prebuilt
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-external-nvme'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: external-usb-nvme
+      - id: ver
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          REQ_VER: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          def parse(v):
+              m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', v.strip())
+              if not m:
+                  raise SystemExit(f'Invalid 3-part version: {v!r}')
+              return tuple(int(x) for x in m.groups())
+          req = os.environ['REQ_VER'].strip()
+          up = os.environ['UPSTREAM_TAG'].strip()
+          raw_tags = subprocess.check_output(
+              ['gh', 'release', 'list', '--limit', '100', '--json', 'tagName'], text=True
+          )
+          existing = {r['tagName'] for r in json.loads(raw_tags)}
+          if req:
+              cand = parse(req)
+          else:
+              cand = parse(up)
+              while f'v{cand[0]}.{cand[1]}.{cand[2]}' in existing:
+                  cand = (cand[0], cand[1], cand[2] + 1)
+          ver = f'{cand[0]}.{cand[1]}.{cand[2]}'
+          tag = f'v{ver}'
+          print(f'Planned release: {tag} (upstream {up})')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'version={ver}\ntag={tag}\n')
+          PY
+
+  build-kexts:
+    needs: plan
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select Xcode 26.1.x SDK (fallback default)
+        run: |
+          for app in /Applications/Xcode_26.1*.app /Applications/Xcode_26.2*.app; do
+            if [ -d "$app" ]; then
+              sudo xcode-select -s "$app/Contents/Developer"
+              break
+            fi
+          done
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+      - name: Compile modified kext objects (no KDK)
+        run: |
+          python3 .github/scripts/build-fork-kexts.py \
+            --work "$RUNNER_TEMP/kext-work" \
+            --out "$RUNNER_TEMP/fork-kexts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-kexts
+          path: ${{ runner.temp }}/fork-kexts
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-and-release:
+    needs: [plan, build-kexts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: fork-kexts
+          path: ${{ runner.temp }}/fork-kexts
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd curl git python3
+      - name: Assemble and verify 7-asset release
+        run: |
+          python3 .github/scripts/assemble-fork-release.py \
+            --upstream-tag "${{ inputs.upstream_tag }}" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --kexts "$RUNNER_TEMP/fork-kexts" \
+            --inputs "$RUNNER_TEMP/inputs" \
+            --work "$RUNNER_TEMP/work" \
+            --dist "$RUNNER_TEMP/dist"
+          ls -lh "$RUNNER_TEMP/dist"
+          cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish GitHub Release
+        if: inputs.publish == true
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$TAG" "$RUNNER_TEMP"/dist/* \
+            --target external-usb-nvme \
+            --title "$TAG" \
+            --notes "外置 USB-C NVMe 官方同构预编译发行版（基于上游 \`${UPSTREAM_TAG}\`）。
+
+          包含完整 7 个官方同构资产（含 \`installer.img\`、\`erhai-prebuilt-*.tar.zst\`、\`prebuilt-manifest.json\`、\`PREBUILT-SHA256SUMS\`），由 GitHub Actions 全云端构建并通过 \`verify_clean_prebuilt()\` 与隐私扫描门禁。"

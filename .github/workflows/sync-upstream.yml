@@ -19,7 +19,10 @@ jobs:
   sync:
     if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-external-nvme'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      should_release: ${{ steps.sync.outputs.should_release }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,16 +31,19 @@ jobs:
           persist-credentials: true
           token: ${{ secrets.SYNC_TOKEN || github.token }}
 
-      - name: Fetch upstream and sync mirrors + rebase external-usb-nvme
+      - name: Fetch upstream, mirror main/dev, rebase external-usb-nvme, and run host tests
         id: sync
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
           HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+          UPSTREAM_REPO: yzddmr6/onepluspad-2pro-macos
           UPSTREAM_URL: https://github.com/yzddmr6/onepluspad-2pro-macos.git
           TARGET_BRANCH: external-usb-nvme
           ISSUE_TITLE: '上游同步待处理 (Upstream sync needs attention)'
         run: |
           set -euo pipefail
+          echo "should_release=false" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -47,7 +53,7 @@ jobs:
             local upstream_main="$3"
             local body
             body=$(cat <<EOF
-          自动同步上游 \`yzddmr6/onepluspad-2pro-macos\` 时暂停，未修改 \`${TARGET_BRANCH}\` 分支。
+          自动同步上游 \`${UPSTREAM_REPO}\` 时暂停，未修改 \`${TARGET_BRANCH}\` 分支。
 
           - **原因**：${reason}
           - **上游 \`main\`**：\`${upstream_main}\`
@@ -56,14 +62,6 @@ jobs:
           ### 详情
           \`\`\`
           ${detail}
-          \`\`\`
-
-          ### 本地处理参考
-          \`\`\`bash
-          git fetch origin
-          git checkout main && git merge --ff-only origin/main
-          git checkout dev && git merge --ff-only origin/dev
-          git checkout ${TARGET_BRANCH} && git rebase origin/main
           \`\`\`
           EOF
           )
@@ -83,58 +81,67 @@ jobs:
           UPSTREAM_MAIN=$(git rev-parse upstream/main)
           OLD_EXT=$(git rev-parse "origin/${TARGET_BRANCH}")
 
-          # 1. Fast-forward main and dev mirrors only (never force-push mirrors).
+          # 1. Strictly fast-forward main and dev mirrors (zero custom commits).
           for br in main dev; do
             up=$(git rev-parse "upstream/${br}")
             cur=$(git rev-parse "origin/${br}")
             if [ "$up" != "$cur" ]; then
               if git merge-base --is-ancestor "$cur" "$up"; then
                 if ! out=$(git push origin "${up}:refs/heads/${br}" 2>&1); then
-                  notify "无法推送镜像分支 ${br}（可能涉及 .github/workflows 变更需人工推送）" "$out" "$UPSTREAM_MAIN"
-                  echo "status=failed_mirror_${br}" >> "$GITHUB_OUTPUT"
+                  notify "无法推送镜像分支 ${br}" "$out" "$UPSTREAM_MAIN"
                   exit 0
                 fi
-                echo "Fast-forwarded ${br}: ${cur:0:8} -> ${up:0:8}"
               else
-                notify "上游 ${br} 历史发生改写，无法 fast-forward" "origin/${br}=${cur} upstream/${br}=${up}" "$UPSTREAM_MAIN"
-                echo "status=diverged_${br}" >> "$GITHUB_OUTPUT"
+                notify "镜像分支 ${br} 与上游分叉" "origin/${br}=${cur} upstream/${br}=${up}" "$UPSTREAM_MAIN"
                 exit 0
               fi
             fi
           done
 
-          # 2. Official releases only: skip rebase if target branch already includes latest upstream/main.
-          if git merge-base --is-ancestor "$UPSTREAM_MAIN" "$OLD_EXT"; then
-            echo "${TARGET_BRANCH} (${OLD_EXT:0:8}) already includes upstream/main (${UPSTREAM_MAIN:0:8}); nothing to do."
-            echo "status=up_to_date" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # 2. Check newest official upstream release (ignore drafts and prereleases).
+          UP_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases" --jq '[.[] | select((.draft|not) and (.prerelease|not)) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0].tag_name // empty')
+          echo "Latest official upstream release: ${UP_TAG:-none}"
 
-          # 3. Trial rebase onto upstream/main (official release branch) on a scratch branch.
-          git checkout -B tmp-sync "$OLD_EXT"
-          if ! out=$(git rebase "$UPSTREAM_MAIN" 2>&1); then
-            git rebase --abort || true
-            notify "rebase ${TARGET_BRANCH} 到 upstream/main 产生冲突" "$out" "$UPSTREAM_MAIN"
-            echo "status=conflict" >> "$GITHUB_OUTPUT"
-            exit 0
+          # 3. Rebase external-usb-nvme onto upstream/main when behind.
+          git checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
+          if ! git merge-base --is-ancestor "$UPSTREAM_MAIN" "$OLD_EXT"; then
+            if ! out=$(git rebase "$UPSTREAM_MAIN" 2>&1); then
+              git rebase --abort || true
+              notify "rebase ${TARGET_BRANCH} 到 upstream/main 产生冲突" "$out" "$UPSTREAM_MAIN"
+              exit 0
+            fi
           fi
 
           # 4. Guard unique fork markers.
           if [ ! -f docs/EXTERNAL_NVME.md ] \
             || ! grep -q "docs/EXTERNAL_NVME.md" README.md \
             || ! grep -q "docs/EXTERNAL_NVME.md" README.en.md \
-            || [ ! -f .github/workflows/sync-upstream.yml ]; then
-            notify "rebase 后检测到本仓库独特说明或工作流缺失" "missing EXTERNAL_NVME.md marker in READMEs or sync-upstream.yml" "$UPSTREAM_MAIN"
-            echo "status=marker_missing" >> "$GITHUB_OUTPUT"
+            || [ ! -f .github/workflows/sync-upstream.yml ] \
+            || [ ! -f .github/workflows/release-prebuilt.yml ]; then
+            notify "检测到本仓库独特说明或工作流缺失" "missing fork markers or workflows" "$UPSTREAM_MAIN"
             exit 0
           fi
 
-          # 5. Run targeted host tests for the external NVMe stack.
+          # 5. Run full external-NVMe & OTA host test suite when branch moved or new upstream tag appeared.
+          NEW_EXT=$(git rev-parse HEAD)
+          NEED_RELEASE=false
+          if [ -n "$UP_TAG" ]; then
+            if ! gh release list --limit 100 --json body --jq '.[].body' | grep -q "\`${UP_TAG}\`"; then
+              NEED_RELEASE=true
+            fi
+          fi
+          if [ "$NEW_EXT" = "$OLD_EXT" ] && [ "$NEED_RELEASE" != "true" ]; then
+            echo "Already up-to-date with upstream/main and ${UP_TAG:-none}."
+            exit 0
+          fi
+
           OUT=$(mktemp -d)
           trap 'rm -rf "$OUT"' EXIT
           if ! out=$({
             set -euo pipefail
             python3 tests/image/test_external_disk.py
+            python3 tests/installer/test_external_ota.py
+            python3 tests/installer/test_tablet.py
             python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
             c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
               -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -I"$OUT" \
@@ -144,42 +151,40 @@ jobs:
               -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu -I"$OUT" \
               drivers/soc/usb/host/Sm8750UsbHost/tests/xhcihost_host.cpp -o "$OUT/t_xhci"
             "$OUT/t_xhci"
-            python3 -c 'import sys; sys.path.insert(0, "image"); import system_disk as s, packed_ramdisk as p
-          pages = 70144
-          open(sys.argv[1], "wb").write(s.store_header(pages, pages)); open(sys.argv[2], "w").write(p.logical_hash(pages * 4096, []))
-          with open(sys.argv[3], "wb") as disk:
-              disk.truncate(pages * 4096)
-              for i in (0, 1, 1000, pages - 1):
-                  disk.seek(i * 4096); disk.write(bytes([0x80 | i & 0x3f]) * 4096)
-          window = (1 + -(-pages // 32768) + pages) * 4096
-          count, present, _ = s.store_image(sys.argv[3], sys.argv[4], window)
-          s.store_header_image(sys.argv[5], window, count, present)' \
-              "$OUT/header" "$OUT/digest" "$OUT/disk.img" "$OUT/disk.sparse" "$OUT/disk-header.sparse"
             c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-              -Idrivers/common/ramblock -Idrivers/common/include drivers/common/ramblock/tests/persist_system.cpp -o "$OUT/t_persist"
-            "$OUT/t_persist" "$OUT/header" "$OUT/digest" "$OUT/disk.img" "$OUT/disk.sparse" "$OUT/disk-header.sparse"
+              -Idrivers/soc/usb/host/ErhaiUsbDiskProxy \
+              drivers/soc/usb/host/ErhaiUsbDiskProxy/tests/proxy_core_host.cpp -o "$OUT/t_proxy"
+            "$OUT/t_proxy"
             c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
               -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/root_publication.cpp -o "$OUT/t_root"
             "$OUT/t_root"
           } 2>&1); then
-            notify "rebase 成功但外置 NVMe 宿主单测失败" "$(echo "$out" | tail -n 80)" "$UPSTREAM_MAIN"
-            echo "status=tests_failed" >> "$GITHUB_OUTPUT"
+            notify "rebase 成功但外置 NVMe / OTA 宿主单测失败" "$(echo "$out" | tail -n 80)" "$UPSTREAM_MAIN"
             exit 0
           fi
 
-          # 6. Push safely with --force-with-lease. Rebasing a branch that carries .github/workflows/
-          # requires a PAT with workflows write permission (SYNC_TOKEN); default GITHUB_TOKEN only notifies.
-          NEW_EXT=$(git rev-parse HEAD)
-          if [ "$HAS_SYNC_TOKEN" != "true" ]; then
-            notify "试 rebase 与 5 项宿主单测全部通过，但未配置 SYNC_TOKEN，未自动强推含工作流的分支（本地执行下方命令即可完成同步，或添加含 Workflows 写权限的 SYNC_TOKEN Secret）" "rebased=${NEW_EXT} onto upstream/main=${UPSTREAM_MAIN}" "$UPSTREAM_MAIN"
-            echo "status=ready_manual_push" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! out=$(git push "--force-with-lease=${TARGET_BRANCH}:${OLD_EXT}" origin "HEAD:refs/heads/${TARGET_BRANCH}" 2>&1); then
-            notify "推送 ${TARGET_BRANCH} 失败（请检查 SYNC_TOKEN 权限或分支保护）" "$out" "$UPSTREAM_MAIN"
-            echo "status=push_failed" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$NEW_EXT" != "$OLD_EXT" ]; then
+            if [ "$HAS_SYNC_TOKEN" != "true" ]; then
+              notify "试 rebase 与单测全部通过，但未配置 SYNC_TOKEN，未强推含工作流的分支" "rebased=${NEW_EXT}" "$UPSTREAM_MAIN"
+              exit 0
+            fi
+            if ! out=$(git push "--force-with-lease=${TARGET_BRANCH}:${OLD_EXT}" origin "HEAD:refs/heads/${TARGET_BRANCH}" 2>&1); then
+              notify "推送 ${TARGET_BRANCH} 失败" "$out" "$UPSTREAM_MAIN"
+              exit 0
+            fi
           fi
 
-          echo "Rebased ${TARGET_BRANCH}: ${OLD_EXT:0:8} -> ${NEW_EXT:0:8} onto upstream/main (${UPSTREAM_MAIN:0:8})"
-          echo "status=synced" >> "$GITHUB_OUTPUT"
+          if [ "$NEED_RELEASE" = "true" ] && [ -n "$UP_TAG" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_tag=${UP_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    uses: ./.github/workflows/release-prebuilt.yml
+    with:
+      upstream_tag: ${{ needs.sync.outputs.upstream_tag }}
+      publish: true
+    secrets:
+      SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
