@@ -166,7 +166,15 @@ def validate(table):
     need(last.last <= table.last, 'Partition exceeds the disk')
     tail = table.parts[15:]
     linux, macos = ['linux_rootfs', 'linux_data'], [ESP_NAME, NVRAM_NAME, MACOS_NAME]
-    kinds = {(): 'stock', tuple(linux): 'linux', tuple(macos): 'macos', (*linux, *macos): 'linux-macos'}
+    ext = [ESP_NAME, NVRAM_NAME]
+    kinds = {
+        (): 'stock',
+        tuple(linux): 'linux',
+        tuple(macos): 'macos',
+        (*linux, *macos): 'linux-macos',
+        tuple(ext): 'external-macos',
+        (*linux, *ext): 'linux-external-macos',
+    }
     kind = kinds.get(tuple(p.name for p in tail))
     need(kind, 'Unrecognized partition layout')
     for part in tail:
@@ -174,7 +182,8 @@ def validate(table):
     if kind.endswith('macos'):
         need(table.part(ESP_NAME).size >= GIB, 'Unexpected ESP size')
         need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
-        need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
+        if not kind.endswith('external-macos'):
+            need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
     return kind
 
 

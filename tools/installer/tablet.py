@@ -34,7 +34,8 @@ import isc_volumes
 import main
 import macos_release
 import system_disk
-from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan, shares
+import boot_slot
+from layout import APFS, CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan, shares
 from sparse import zero_image
 from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, cmdline_words, quote
 
@@ -104,7 +105,7 @@ def latest_release(releases_url=RELEASES_API):
     with urllib.request.urlopen(request, timeout=RELEASE_TIMEOUT) as response:
         entries = json.loads(response.read().decode('utf-8'))
     best = None
-    for entry in entries if isinstance(entry, list) else ():
+    for entry in entries if isinstance(entries, list) else ():
         if not isinstance(entry, dict) or entry.get('draft') or entry.get('prerelease'):
             continue
         tag = entry.get('tag_name') or ''
@@ -139,6 +140,76 @@ def attribute(path):
         return ''
 
 
+MIN_EXTERNAL_APFS_BYTES = 24 * main.GIB
+
+
+def parse_gpt_apfs(path, sector=512):
+    """Read a GPT on PATH (logical SECTOR bytes) and return [(part_num, offset_bytes, size_bytes)] for APFS partitions."""
+    with open(path, 'rb') as stream:
+        stream.seek(sector)
+        hdr = stream.read(sector)
+        if len(hdr) < 92 or hdr[:8] != b'EFI PART':
+            return []
+        hsize, hcrc = struct.unpack_from('<II', hdr, 12)
+        if hsize < 92 or hsize > sector:
+            return []
+        check = bytearray(hdr[:hsize])
+        check[16:20] = bytes(4)
+        if (zlib.crc32(check) & 0xFFFFFFFF) != hcrc:
+            return []
+        entry_lba = struct.unpack_from('<Q', hdr, 72)[0]
+        num_entries, entry_size, entries_crc = struct.unpack_from('<III', hdr, 80)
+        if entry_size < 128 or num_entries == 0 or num_entries > 256 or entry_size > 1024:
+            return []
+        stream.seek(entry_lba * sector)
+        raw = stream.read(num_entries * entry_size)
+    if len(raw) != num_entries * entry_size or (zlib.crc32(raw) & 0xFFFFFFFF) != entries_crc:
+        return []
+    found = []
+    for idx in range(num_entries):
+        entry = raw[idx * entry_size:(idx + 1) * entry_size]
+        kind = str(uuid.UUID(bytes_le=entry[0:16])).upper()
+        if kind != APFS:
+            continue
+        first_lba, last_lba = struct.unpack_from('<QQ', entry, 32)
+        if last_lba >= first_lba:
+            found.append((idx + 1, first_lba * sector, (last_lba - first_lba + 1) * sector))
+    return found
+
+
+def find_external_macos(path_fn=Path):
+    """Locate the main APFS partition on an attached 512 B USB-C NVMe GPT disk, or None."""
+    sys_block = path_fn('/sys/block')
+    if not sys_block.is_dir():
+        return None
+    internal = Path(CFG['disk']).name
+    candidates = []
+    for entry in sorted(sys_block.iterdir()):
+        name = entry.name
+        if not name.startswith('sd') or name == internal:
+            continue
+        dev_link = entry / 'device'
+        if not dev_link.exists():
+            continue
+        try:
+            real = os.path.realpath(dev_link)
+            sector = int((entry / 'queue/logical_block_size').read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if '/usb' not in real or sector != 512:
+            continue
+        disk_path = path_fn(f'/dev/{name}')
+        try:
+            apfs_parts = parse_gpt_apfs(disk_path, sector=sector)
+        except OSError:
+            continue
+        for part_num, offset, size in apfs_parts:
+            if size >= MIN_EXTERNAL_APFS_BYTES:
+                candidates.append((size, dict(disk=f'/dev/{name}', device=f'/dev/{name}{part_num}',
+                                              offset=offset, size=size, sector=sector)))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
 class Events:
     """What the setup server shows; the transactions call it as they go."""
 
@@ -167,6 +238,9 @@ class TabletInstaller(main.Installer):
         self.env_bytes = 0
         self.resumed = False
         self.esp_checked = False
+        self.slot = 'a'
+        self.boot_part = 'boot_a'
+        self.external_macos = None
         self.beside = None   # the system disk assembled beside the installed one: its layout and its place on the partition
         work = Path(work or tempfile.mkdtemp(prefix='erhai-installer-', dir='/run'))
         args = argparse.Namespace(
@@ -190,11 +264,18 @@ class TabletInstaller(main.Installer):
         return None
 
     def connect(self, timeout=None):
-        need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
+        slot = self.fb.variable('current-slot')
+        need(slot in ('a', 'b'), f'Unsupported active slot: {slot}')
+        self.slot = slot
+        self.boot_part = f'boot_{slot}'
         # This kernel's own arguments and ABL's identity arguments, which a boot menu start has only in a copy.
         words = self.path('/proc/cmdline').read_text().strip() + ' ' + self.path(ABL_CMDLINE).read_text().strip()
         raw = self.channel.run('installer-device inspect')
         self.read_tablet(re.sub(r'^CMDLINE=.*$', lambda _: 'CMDLINE=' + words, raw, count=1, flags=re.M))
+        if self.existing in ('external-macos', 'linux-external-macos'):
+            self.external_macos = find_external_macos(self.path)
+        else:
+            self.external_macos = None
         self.manifest = dict(layout=self.args.layout, model=self.model['name'], files={})
 
     def reconnect(self, timeout=None):
@@ -359,20 +440,22 @@ class TabletInstaller(main.Installer):
             return False, None
 
     def installed_layout(self):
-        """The layout installed now, from the GPT and boot_a, or None when macOS is not installed."""
-        if self.existing not in ('macos', 'linux-macos'):
+        """The layout installed now, from the GPT (and external USB-C NVMe when present) and boot_<slot>, or None."""
+        is_ext = self.existing in ('external-macos', 'linux-external-macos') and self.external_macos is not None
+        if self.existing not in ('macos', 'linux-macos') and not is_ext:
             return None
-        boot = self.work / 'live-boot_a.img'
+        boot = self.work / f'live-{self.boot_part}.img'
         if not boot.is_file():
-            self.channel.download('/dev/disk/by-partlabel/boot_a', boot)
+            self.channel.download(f'/dev/disk/by-partlabel/{self.boot_part}', boot)
         whole, hooked = self.inspect_boot(boot)
         android = hooked['have_android'] if hooked else False
         if not whole:
-            # The ESP was written before boot_a: its state or its menu says what boot_a was to hold.
+            # The ESP was written before boot_<slot>: its state or its menu says what boot_<slot> was to hold.
             esp = self.read_esp()
             state = esp.get('state') or {}
             android = 'android' in (LAYOUT_SYSTEMS.get(state.get('layout')) or esp.get('systems', ()))
-        return ('android-' if android else '') + ('linux-' if self.existing == 'linux-macos' else '') + 'macos'
+        has_linux = self.existing in ('linux-macos', 'linux-external-macos')
+        return ('android-' if android else '') + ('linux-' if has_linux else '') + 'macos'
 
     def modes(self, esp=None):
         esp = self.read_esp() if esp is None else esp
@@ -484,7 +567,7 @@ class TabletInstaller(main.Installer):
             if sha256:
                 need(main.digest(part) == sha256, f'{url}: SHA-256 {main.digest(part)}, expected {sha256}')
             self.channel.run(f'erhai-self-image {quote(staged)} --from {quote(part)}' + (' --any' if sha256 else ''))
-        size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
+        size = int(self.fb.variable(f'partition-size:{self.boot_part}'), 16)   # installer.img is sealed to it
         part = image.with_name(image.name + '.part')
         self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
         module['download'](url, image, module['Progress'](arrived, 'download', size), check)
@@ -751,23 +834,24 @@ class TabletInstaller(main.Installer):
         """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or accepted before a
         power cut left boot_a part written."""
         self.boot_inputs()
-        live = self.work / 'boot_a.img'
+        part = self.boot_part
+        live = self.work / f'{part}.img'
         live.unlink(missing_ok=True)
-        self.channel.download('/dev/disk/by-partlabel/boot_a', live)
+        self.channel.download(f'/dev/disk/by-partlabel/{part}', live)
         whole, _ = self.inspect_boot(live)
         if keep and whole and self.keeps_boot(live):
-            print('this release does not change boot_a; not written', flush=True)
+            print(f'this release does not change {part}; not written', flush=True)
             return
-        backup = self.work / 'backup/android/boot_a.img'
-        if not backup.is_file() and (self.work / 'esp-backup/android/boot_a.img').is_file():
-            backup = self.work / 'esp-backup/android/boot_a.img'
+        backup = self.work / f'backup/android/{part}.img'
+        if not backup.is_file() and (self.work / f'esp-backup/android/{part}.img').is_file():
+            backup = self.work / f'esp-backup/android/{part}.img'
         if not backup.is_file() and self.has_esp():
             with self.esp() as root:
-                if (root / BACKUP / 'android/boot_a.img').is_file():
+                if (root / BACKUP / f'android/{part}.img').is_file():
                     backup.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(root / BACKUP / 'android/boot_a.img', backup)
+                    shutil.copyfile(root / BACKUP / f'android/{part}.img', backup)
         android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
-        need(whole or backup.is_file(), 'Writing boot_a was cut short, and the ESP holds no backup of the original one: install '
+        need(whole or backup.is_file(), f'Writing {part} was cut short, and the ESP holds no backup of the original one: install '
              'from a computer with --android-backup')
         hook = runpy.run_path(str(main.HOOK_TOOL))
         target = self.work / 'boot-target.img'
@@ -777,8 +861,8 @@ class TabletInstaller(main.Installer):
             board_path=self.board_toml, gop_path=self.gop_toml, avbtool_path=main.AVBTOOL)
         sealed = hook['seal_boot_version'](target, live if whole else backup, main.AVBTOOL, self.work / 'boot-sealed.img')
         need(Path(sealed).stat().st_size == live.stat().st_size,
-             f'Hooked boot_a image ({Path(sealed).stat().st_size} B) differs from boot_a ({live.stat().st_size} B)')
-        self.fb.flash('boot_a', sealed)
+             f'Hooked {part} image ({Path(sealed).stat().st_size} B) differs from {part} ({live.stat().st_size} B)')
+        self.fb.flash(part, sealed)
         if self.args.next_boot:
             self.channel.run('installer-device set-next-boot ' + self.args.next_boot)
 
@@ -787,8 +871,20 @@ class TabletInstaller(main.Installer):
         self.mark_boot()
         with self.esp(write=True) as root:
             (root / STATE).unlink(missing_ok=True)
-        print('Installation written; boot_a written last and read back.', flush=True)
+        print(f'Installation written; {self.boot_part} written last and read back.', flush=True)
         self.fb.run('reboot')
+
+    def mark_boot(self):
+        """Mark the active boot slot partition as started successfully in the GPT."""
+        self.boot_unmarked = not boot_slot.request(
+            self.channel, CFG['disk'] + str(self.table.part('macos_esp').number), part_name=self.boot_part)
+
+    def external_system_view(self):
+        """Read (xid, {slot: (role, uuid)}) directly from the main APFS partition on external USB-C NVMe."""
+        tools = system_disk.volume_tools()
+        disk = system_disk.PlainDisk(self.path(self.external_macos['device']), 0)
+        txn = tools.Transaction(disk)
+        return txn.old_xid, system_disk.volumes_of(txn, tools)
 
     def macos_change(self, version):
         """The free pieces assemble_beside() works in, and what the interface shows of a change from VERSION's macOS."""
@@ -802,7 +898,22 @@ class TabletInstaller(main.Installer):
         the installation and by the System volume on the disk itself; otherwise the change, dict('from', 'to', 'gib': the size
         of each of the two pieces it takes, 'place': where the new system is assembled, build-support/tablet.py assemble_beside). Refused when there
         is no place for it. Reads only."""
-        release, system = macos_release.release(), self.installed_system()
+        release = macos_release.release()
+        if self.external_macos is not None:
+            _, volumes = self.external_system_view()
+            installed = {slot: uuid_str for slot, (_, uuid_str) in volumes.items() if slot in system_disk.SYSTEM_SLOTS}
+            with self.esp() as root:
+                def read(rel):
+                    path = root / rel
+                    return main.version_fields(path.read_text()) if path.is_file() else {}
+                version = read('EFI/DARWIN/VERSION')
+                disk, inventory = (read(f'{main.SCAN}/{name}') for name in ('disk.json', 'root-inventory.json'))
+            if version.get('root_code_sha256') == macos_release.system_code(inventory.get('records', [])) == \
+                    release['root_code_sha256'] and system_disk.system_volumes(disk) == installed:
+                return None
+            raise ValueError('External NVMe macOS system version differs from this release; update from a computer. '
+                             'Nothing was written')
+        system = self.installed_system()
         staged, version = self.staged_files(system, self.esp_device())
         with self.esp() as root:
             def read(rel):
@@ -828,6 +939,26 @@ class TabletInstaller(main.Installer):
         place = {name: (first * system_disk.PAGE, blocks * system_disk.PAGE) for name, (first, blocks) in zip(sizes, runs)}
         return dict(change, place=dict(place, checkpoint=system.xid))
 
+    def _update_external_esp(self, managed):
+        """Atomically stage, verify, and swap changed ESP files for an external-NVMe same-macOS update."""
+        with self.esp(write=True) as root:
+            live = {role: main.digest(root / rel) for role, rel, _ in managed if (root / rel).is_file()}
+            changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
+                       if live.get(role) != self.manifest['files'][role]['sha256']]
+            self.need_room(root, [Path(self.file(role)).stat().st_size for role, _, _ in changed])
+            for role, rel, _ in changed:
+                self.put(root, rel + '.NEW', self.file(role))
+            self.channel.run('sync')
+            for _, rel, prev_rel in changed:
+                target = root / rel
+                if prev_rel and target.is_file():
+                    (root / prev_rel).unlink(missing_ok=True)
+                    target.replace(root / prev_rel)
+                (root / (rel + '.NEW')).replace(target)
+            self.channel.run('sync')
+        if changed:
+            print('Updated ESP files: ' + ', '.join(rel for _, rel, _ in changed), flush=True)
+
     def update(self):
         change = self.new_macos()
         self.events.step('check')
@@ -836,6 +967,25 @@ class TabletInstaller(main.Installer):
         layout = self.installed_layout()
         need(layout is not None, 'macOS is not installed here')
         self.args.layout = layout
+        if self.external_macos is not None:
+            self.events.step('download')
+            self.fetch_env(self.table)
+            self.outputs.update(self.boot_components())
+            version = json.loads(self.file('version').read_text())
+            files = {role: dict(name=Path(path).name, bytes=Path(path).stat().st_size, sha256=main.digest(path))
+                     for role, path in self.outputs.items()}
+            self.manifest = dict(version, layout=layout, store_bytes=self.external_macos['size'], files=files)
+            self.events.step('boot')
+            managed = [(role, rel, previous) for role, rel, previous in main.ESP_FILES if role in self.manifest['files']]
+            self._update_external_esp(managed)
+            live_boot = self.work / f'live-{self.boot_part}.img'
+            if not live_boot.is_file():
+                self.channel.download(f'/dev/disk/by-partlabel/{self.boot_part}', live_boot)
+            whole, _ = self.inspect_boot(live_boot)
+            if not (whole and self.keeps_boot(live_boot)):
+                self.write_boot(False)
+            self.finish()
+            return
         self.name_staged(self.installed_system(), self.esp_device())
         self.events.step('download')
         self.fetch_env(self.table)
@@ -846,7 +996,7 @@ class TabletInstaller(main.Installer):
         self.manifest = dict(version, layout=layout, store_bytes=self.table.part(MACOS_NAME).size, files=files)
         if not change:
             self.events.step('boot')
-        if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
+        if not self.inspect_boot(self.work / f'live-{self.boot_part}.img')[0]:
             self.write_boot(False)
         super().update()
 

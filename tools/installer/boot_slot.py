@@ -147,18 +147,21 @@ def put_back(disk, copies, number):
             raise Damaged(f'the partition table copy at sector {copy.fields.lba} could not be put back')
 
 
-def mark(disk, boot_a, keep):
-    """Mark BOOT_A, (number, first sector, last sector) as the kernel has it, in both copies of DISK's table, after
+def mark(disk, boot_a, keep, part_name='boot_a'):
+    """Mark PART_NAME, (number, first sector, last sector) as the kernel has it, in both copies of DISK's table, after
     KEEP(copies) has saved them. Returns whether anything was written. A ValueError leaves the table as it was."""
+    other_name = 'boot_b' if part_name == 'boot_a' else 'boot_a'
+    slot_label = 'A' if part_name == 'boot_a' else 'B'
     primary = read_copy(disk, 1)
     backup = read_copy(disk, primary.fields.other)
     need(backup.fields.other == 1, 'the two GPT headers do not point at each other')
     need(backup.entries == primary.entries, 'the two copies of the GPT differ')
     sectors = [lba + i for copy in (backup, primary) for lba, data in copy.runs() for i in range(len(data) // disk.sector)]
     need(len(set(sectors)) == len(sectors), 'the two copies of the GPT overlap')
-    number, entry = primary.find('boot_a')
-    need((number, entry.first, entry.last) == boot_a, 'boot_a is elsewhere in the GPT than the kernel has it')
-    need(entry.attributes & ACTIVE and not primary.find('boot_b')[1].attributes & ACTIVE, 'slot A is not the active one')
+    number, entry = primary.find(part_name)
+    need((number, entry.first, entry.last) == boot_a, f'{part_name} is elsewhere in the GPT than the kernel has it')
+    need(entry.attributes & ACTIVE and not primary.find(other_name)[1].attributes & ACTIVE,
+         f'slot {slot_label} is not the active one')
     if primary.entries[primary.slot_offset(number)] == MARKED:
         return False
     keep((backup, primary))
@@ -199,9 +202,9 @@ def keep_on_esp(shell, esp_device, disk, sector, copies):
         shell.run(f'sync; umount {ESP_MOUNT}', quiet=True)
 
 
-def mark_live(shell, esp_device):
-    """mark() on the disk the kernel has boot_a on."""
-    node = LocalFastboot(shell, CFG['disk']).sysfs('boot_a')
+def mark_live(shell, esp_device, part_name='boot_a'):
+    """mark() on the disk the kernel has PART_NAME on."""
+    node = LocalFastboot(shell, CFG['disk']).sysfs(part_name)
     uevent = dict(line.split('=', 1) for line in (node / 'uevent').read_text().splitlines())
     name = re.sub(r'\d+$', '', uevent['DEVNAME'])
     sector = int(shell.path(f'/sys/class/block/{name}/queue/logical_block_size').read_text())
@@ -209,25 +212,27 @@ def mark_live(shell, esp_device):
     first, count = (int((node / key).read_text()) * 512 // sector for key in ('start', 'size'))
     with closing(Disk(shell.path('/dev/' + name), sector)) as disk:
         return mark(disk, (int(uevent['PARTN']), first, first + count - 1),
-                    lambda copies: keep_on_esp(shell, esp_device, '/dev/' + name, sector, copies))
+                    lambda copies: keep_on_esp(shell, esp_device, '/dev/' + name, sector, copies),
+                    part_name=part_name)
 
 
-def request(channel, esp_device):
-    """Run this file in the installer environment behind CHANNEL: whether boot_a is marked. A RuntimeError means a
+def request(channel, esp_device, part_name='boot_a'):
+    """Run this file in the installer environment behind CHANNEL: whether PART_NAME is marked. A RuntimeError means a
     damaged table, with the tablet kept running."""
-    report = channel.run(f'python3 {TOOL} {esp_device}')
+    extra = f' {part_name}' if part_name != 'boot_a' else ''
+    report = channel.run(f'python3 {TOOL} {esp_device}{extra}')
     print(report, flush=True)
     return not report.startswith('WARNING')
 
 
-def main(shell, esp_device):
+def main(shell, esp_device, part_name='boot_a'):
     hold = shell.path(HOLD)
     if hold.exists():
         sys.exit(hold.read_text())
     try:
-        written = mark_live(shell, esp_device)
-        print('boot_a marked as started successfully in both copies of the GPT; the sectors before are on the ESP in ' + SAVED
-              if written else 'boot_a is already marked as started successfully; the GPT was not written')
+        written = mark_live(shell, esp_device, part_name=part_name)
+        print(f'{part_name} marked as started successfully in both copies of the GPT; the sectors before are on the ESP in ' + SAVED
+              if written else f'{part_name} is already marked as started successfully; the GPT was not written')
     except Damaged as error:
         hold.write_text(DAMAGED.format(error))
         sys.exit(hold.read_text())
@@ -236,4 +241,4 @@ def main(shell, esp_device):
 
 
 if __name__ == '__main__':
-    main(LocalSerial(), sys.argv[1])
+    main(LocalSerial(), sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'boot_a')
