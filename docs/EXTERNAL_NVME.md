@@ -162,7 +162,7 @@ git push fork fix/your-topic
 ## 自动同步机制
 
 `.github/workflows/sync-upstream.yml` 每天定时（`03:17 UTC` / `11:17 CST`）同步上游并执行外置 NVMe 宿主单测；若 rebase 产生冲突或单测失败，会**自动暂停并创建 Issue 提醒**，绝不强推或发布损坏版本。  
-云端全自动构建与 Release 流水线（`release-prebuilt.yml`）复用上游官方 Release 的未改组件、在 GitHub Actions `macos-26` 上仅重编 `storage` / `usb` / `power` 3 组 `.o`、并在 `ubuntu-latest` 上从纯开源依赖组装 `installer.img` 与校验门禁。
+云端全自动构建与 Release 流水线（`release-prebuilt.yml`）全程运行在 `ubuntu-latest`（无需 `macos-26`、无需 KDK、无需私有 Apple SDK）：复用上游官方 Release 的未改组件、在 `ghcr.io/yzddmr6/erhai-macos-build` 容器内以纯开源头文件重编 `storage` / `usb` / `power` 3 组共 16 个 `.o`（已实测与本地 KDK 构建逐字节一致），并从纯开源依赖组装 `installer.img` 与执行 `verify_clean_prebuilt()` 与隐私扫描门禁。
 
 ---
 
