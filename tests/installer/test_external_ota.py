@@ -140,5 +140,64 @@ class ExternalOtaTests(unittest.TestCase):
             self.assertEqual(len(kept), 1)
 
 
+
+
+    def test_plan_external_creates_esp_and_nvram_without_macos_partition(self):
+        fixed = [
+            layout.Partition(p['number'], p['first'], p['last'], p['name'], p['type'], str(uuid.uuid4()).upper())
+            for p in layout.protected(layout.DEFAULT_MODEL)
+        ]
+        last = layout.CFG['last_usable_lba']
+        stock_tbl = layout.Table(
+            layout.CFG['disk_sectors'], last, str(uuid.uuid4()).upper(),
+            fixed + [layout.Partition(15, fixed[-1].last + 1, last, 'userdata', layout.ANDROID, '')],
+        )
+        planned = layout.plan_external(stock_tbl)
+        names = [p.name for p in planned.parts[14:]]
+        self.assertEqual(names, ['userdata', 'macos_esp', 'macos_nvram'])
+        self.assertEqual(planned.part('macos_esp').size, layout.GIB)
+        self.assertGreater(planned.part('userdata').size, 200 * layout.GIB)
+        self.assertEqual(layout.validate(planned), 'external-macos')
+
+    def test_raw_gpt_relocate_updates_primary_and_backup_crc(self):
+        import runpy
+        import struct
+        import zlib
+        mod = runpy.run_path(str(REPO / 'tools/build-support/tablet.py'))
+        sector = 512
+        logical = 24 * (1 << 30)
+        # Simulate non-MiB aligned disk (+3 sectors)
+        target = logical + 3 * sector
+        with tempfile.NamedTemporaryFile(dir='/tmp', delete=False) as tf:
+            path = Path(tf.name)
+        try:
+            # Build minimal sparse file with system_disk.gpt()
+            import sys
+            sys.path.insert(0, str(REPO / 'image'))
+            import system_disk
+            with open(path, 'wb') as f:
+                f.truncate(target)
+                for off, data in system_disk.gpt(logical):
+                    f.seek(off)
+                    f.write(data)
+            mod['_write_raw_gpt_size'](str(path), target, logical)
+            with open(path, 'rb') as f:
+                mbr = f.read(sector)
+                self.assertEqual(struct.unpack_from('<I', mbr, 458)[0], target // sector - 1)
+                hdr = f.read(sector)
+                hsize, hcrc = struct.unpack_from('<II', hdr, 12)
+                backup_lba = struct.unpack_from('<Q', hdr, 32)[0]
+                self.assertEqual(backup_lba, target // sector - 1)
+                chk = bytearray(hdr[:hsize]); chk[16:20] = bytes(4)
+                self.assertEqual(zlib.crc32(chk) & 0xFFFFFFFF, hcrc)
+                f.seek(backup_lba * sector)
+                bhdr = f.read(sector)
+                self.assertEqual(bhdr[:8], b'EFI PART')
+                bchk = bytearray(bhdr[:hsize]); bchk[16:20] = bytes(4)
+                self.assertEqual(zlib.crc32(bchk) & 0xFFFFFFFF, struct.unpack_from('<I', bhdr, 16)[0])
+            self.assertIsNotNone(tablet.read_gpt_guid(path))
+        finally:
+            path.unlink(missing_ok=True)
+
 if __name__ == '__main__':
     unittest.main()

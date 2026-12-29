@@ -35,7 +35,8 @@ import main
 import macos_release
 import system_disk
 import boot_slot
-from layout import APFS, CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan, shares
+from layout import (APFS, CFG, GIB, LAYOUT_SYSTEMS, MACOS_NAME, NVRAM_NAME, TYPES, Partition, Table,
+                    commands, mkfs_esp, need, plan, plan_external, shares)
 from sparse import zero_image
 from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, cmdline_words, quote
 
@@ -52,7 +53,8 @@ ENV = ('Image', 'initramfs.img', 'erhai.dtb', 'cmdline')
 # Whatever an earlier installation left in RAM-only work that a resumed one still needs, kept beside the state.
 SAVED_FILES = ('identity/IDENTITY.BIN', 'sensors/erhai-sensors.pack', 'kept/unixnu.toml')
 MIN_BATTERY = 30
-MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
+MODES = ('update', 'reinstall-macos', 'install', 'install-external', 'restore-android', 'update-installer')
+MIN_EXTERNAL_USB_BYTES = 48 * GIB
 RELEASES_API = 'https://api.github.com/repos/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases'
 # Linux sends a SYN at 0, 1, 3 and 7 s (initial RTO 1 s, RFC 6298 2.1, doubled each time): four tries.
 RELEASE_TIMEOUT = 15
@@ -210,6 +212,55 @@ def find_external_macos(path_fn=Path):
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
+def read_gpt_guid(path, sector=512):
+    """Return the uppercase GPT Disk GUID of PATH, or None when absent/invalid."""
+    try:
+        with open(path, 'rb') as stream:
+            stream.seek(sector)
+            hdr = stream.read(sector)
+    except OSError:
+        return None
+    if len(hdr) < 92 or hdr[:8] != b'EFI PART':
+        return None
+    hsize, hcrc = struct.unpack_from('<II', hdr, 12)
+    if hsize < 92 or hsize > sector:
+        return None
+    check = bytearray(hdr[:hsize])
+    check[16:20] = bytes(4)
+    if (zlib.crc32(check) & 0xFFFFFFFF) != hcrc:
+        return None
+    return str(uuid.UUID(bytes_le=hdr[56:72])).upper()
+
+
+def find_external_usb_disk(path_fn=Path):
+    """Locate an attached whole 512 B USB block disk (>= 48 GiB) suitable for external macOS install, or None."""
+    sys_block = path_fn('/sys/block')
+    if not sys_block.is_dir():
+        return None
+    internal = Path(CFG['disk']).name
+    candidates = []
+    for entry in sorted(sys_block.iterdir()):
+        name = entry.name
+        if not name.startswith('sd') or name == internal:
+            continue
+        dev_link = entry / 'device'
+        if not dev_link.exists():
+            continue
+        try:
+            real = os.path.realpath(dev_link)
+            sector = int((entry / 'queue/logical_block_size').read_text().strip())
+            sectors = int((entry / 'size').read_text().strip())
+        except (OSError, ValueError):
+            continue
+        size = sectors * 512
+        if '/usb' not in real or sector != 512 or size < MIN_EXTERNAL_USB_BYTES:
+            continue
+        disk_path = path_fn(f'/dev/{name}')
+        guid = read_gpt_guid(disk_path, sector=sector)
+        candidates.append((size, dict(device=f'/dev/{name}', size=size, sector=sector, guid=guid)))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
 class Events:
     """What the setup server shows; the transactions call it as they go."""
 
@@ -241,6 +292,7 @@ class TabletInstaller(main.Installer):
         self.slot = 'a'
         self.boot_part = 'boot_a'
         self.external_macos = None
+        self.external_usb_disk = None
         self.beside = None   # the system disk assembled beside the installed one: its layout and its place on the partition
         work = Path(work or tempfile.mkdtemp(prefix='erhai-installer-', dir='/run'))
         args = argparse.Namespace(
@@ -272,6 +324,7 @@ class TabletInstaller(main.Installer):
         words = self.path('/proc/cmdline').read_text().strip() + ' ' + self.path(ABL_CMDLINE).read_text().strip()
         raw = self.channel.run('installer-device inspect')
         self.read_tablet(re.sub(r'^CMDLINE=.*$', lambda _: 'CMDLINE=' + words, raw, count=1, flags=re.M))
+        self.external_usb_disk = find_external_usb_disk(self.path)
         if self.existing in ('external-macos', 'linux-external-macos'):
             self.external_macos = find_external_macos(self.path)
         else:
@@ -465,6 +518,8 @@ class TabletInstaller(main.Installer):
             found.append('update')
         if installed and esp.get('identity'):
             found.append('reinstall-macos')
+        if self.external_usb_disk is not None:
+            found.append('install-external')
         found.append('install')
         if esp.get('android'):
             found.append('restore-android')
@@ -682,15 +737,29 @@ class TabletInstaller(main.Installer):
         table = Table(saved['sectors'], saved['last'], saved['guid'], [Partition(**p) for p in saved['parts']])
         if table != self.table:
             return None
-        made = shares(table, state['layout'])
-        if any(gib not in (None, made.get(system)) for system, gib in
-               (('android', self.args.android_gib), ('linux', self.args.linux_gib))):
-            return None
+        if not state.get('external'):
+            made = shares(table, state['layout'])
+            if any(gib not in (None, made.get(system)) for system, gib in
+                   (('android', self.args.android_gib), ('linux', self.args.linux_gib))):
+                return None
         self.args.layout = state['layout']
         return state
 
+    def install_external(self):
+        return self.install()
+
     def install(self):
-        keep = self.args.keep_android_linux
+        external = self.mode == 'install-external' or (
+            self.mode == 'reinstall-macos' and self.external_macos is not None)
+        has_esp = any(p.name == 'macos_esp' for p in self.table.parts) and any(
+            p.name == NVRAM_NAME for p in self.table.parts)
+        if external:
+            need(self.external_usb_disk is not None or self.external_macos is not None,
+                 'Connect a USB-C NVMe drive (>= 48 GiB, 512 B sectors) first')
+            if not self.args.layout:
+                has_linux = self.existing in ('linux', 'linux-macos', 'linux-external-macos')
+                self.args.layout = 'android-linux-macos' if has_linux else 'android-macos'
+        keep = self.args.keep_android_linux or (external and has_esp)
         self.events.step('check')
         self.check_power()
         self.check_memory()
@@ -698,7 +767,7 @@ class TabletInstaller(main.Installer):
         esp = self.read_esp()
         self.state = self.start(esp)
         resumed = self.resumed = self.state is not None
-        if keep and not resumed:
+        if self.args.keep_android_linux and not resumed:
             need(self.installed_layout() is not None and esp.get('identity'),
                  'macOS is not installed here; choose install')
             self.args.layout = self.args.layout or self.installed_layout()
@@ -723,8 +792,10 @@ class TabletInstaller(main.Installer):
                 self.state.update(region=self.region, account=bool(self.account))
                 self.save_state()
         else:
-            new = self.table if keep else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
-                                               linux_gib=self.args.linux_gib)
+            new = self.table if keep else (
+                plan_external(self.table) if external
+                else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
+                          linux_gib=self.args.linux_gib))
             new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
             cmd = commands(self.table, new)
             if keep:
@@ -740,7 +811,7 @@ class TabletInstaller(main.Installer):
                 self.check_aux_boot(record['current'], record)
             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
                               account=bool(self.account), table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
-                              debug_channel=bool(esp.get('debug')))
+                              external=external, debug_channel=bool(esp.get('debug')))
         actions = [('partition', 'table', 'gpt')] if cmd else []
         actions.append(('partition', 'format', 'macos_esp'))
         if not keep:
@@ -758,7 +829,7 @@ class TabletInstaller(main.Installer):
             erase=lambda name: self.fb.run('erase', name),
             flash=lambda name: self.flash_nvram(new),
             environment=lambda name: self.fetch_env(new),
-            assemble=lambda name: self.assemble(new),
+            assemble=lambda name: self.assemble(new, external=external),
             files=lambda name: self.write_esp_files(new, keep),
             boot=lambda name: self.write_boot(keep),
         )
@@ -786,15 +857,23 @@ class TabletInstaller(main.Installer):
         zero_image(image, table.part('macos_nvram').size)
         self.fb.flash('macos_nvram', image)
 
-    def assemble(self, table):
+    def assemble(self, table, external=False):
         recipe_path = self.work / 'recipe.toml'
         try:
             DESKTOP['save_private'](recipe_path, recipe(self.region, **self.account))
-            self.channel.run('blockdev --setrw ' + CFG['disk'])
-            self.assembled = self.assembly()['assemble'](
-                device=CFG['disk'] + str(table.part(MACOS_NAME).number), layout=self.args.layout, recipe=recipe_path,
-                downloads=self.downloads(), progress=self.transferred, model=self.model['name'],
-                prebuilt_source=assets())
+            if external:
+                target = self.external_usb_disk or dict(
+                    device=self.external_macos['disk'], guid=read_gpt_guid(self.path(self.external_macos['disk'])))
+                self.assembled = self.assembly()['assemble_external'](
+                    device=target['device'], layout=self.args.layout, recipe=recipe_path,
+                    downloads=self.downloads(), progress=self.transferred, model=self.model['name'],
+                    prebuilt_source=assets(), expected_disk_guid=target.get('guid'))
+            else:
+                self.channel.run('blockdev --setrw ' + CFG['disk'])
+                self.assembled = self.assembly()['assemble'](
+                    device=CFG['disk'] + str(table.part(MACOS_NAME).number), layout=self.args.layout, recipe=recipe_path,
+                    downloads=self.downloads(), progress=self.transferred, model=self.model['name'],
+                    prebuilt_source=assets())
         finally:
             recipe_path.unlink(missing_ok=True)
         print('Assembly: ' + json.dumps(self.assembled.get('stats')), flush=True)
