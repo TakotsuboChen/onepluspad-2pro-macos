@@ -910,7 +910,7 @@ volatile uint8_t gProxyStep = 0;
 using ProxyDiagFn = void (*)(uint32_t *state, uint32_t *inFlight, uint32_t *queued,
                              uint32_t *pmAsleep, uint32_t *pmCalls, uint32_t *backend,
                              int32_t *sleepSyncRc, uint32_t *pmLog,
-                             uint32_t *rebinds, const char **rejWhy);
+                             uint32_t *rebinds, const char **rejWhy, uint32_t *extra);
 ProxyDiagFn gProxyDiagFn = nullptr;
 uint32_t gSleepWdSec = 0;
 thread_call_t gSleepWdCall = nullptr;
@@ -1371,7 +1371,9 @@ void sm8750_port_kick() { portKick(false); }
 extern "C" void sm8750_usbhost_set_proxy_step(uint8_t step)
 {
   __atomic_store_n(&gProxyStep, step, __ATOMIC_RELEASE);
-  if (step >= 1 && step <= 9) traceLiveStep(uint8_t(40 + step));
+  const uint8_t hs = __atomic_load_n(&gLastHostStep, __ATOMIC_ACQUIRE);
+  if (step >= 1 && step <= 9 && !((hs >= 21 && hs <= 34) || (hs >= 50 && hs <= 62)))
+    traceLiveStep(uint8_t(40 + step));
 }
 extern "C" void sm8750_usbhost_set_wake_step(uint8_t step)
 {
@@ -1506,11 +1508,11 @@ bool Sm8750UsbHost::start(IOService *provider)
           if (hs >= 21 && hs <= 62) gTrace.write(0, uint8_t(hs | trace::kPanicked));
           else if (ps >= 1 && ps <= 9) gTrace.write(0, uint8_t((40 + ps) | trace::kPanicked));
           else gTrace.mark(trace::kPanicked);
-          uint32_t pSt = 0xfe, pInf = 0, pQ = 0, pAsl = 0, pPm = 0, pBack = 0, pLog = 0, pReb = 0;
+          uint32_t pSt = 0xfe, pInf = 0, pQ = 0, pAsl = 0, pPm = 0, pBack = 0, pLog = 0, pReb = 0, pExtra = 0;
           int32_t sRc = 0x7ffffffe;
           const char *rej = "";
           if (ProxyDiagFn fn = __atomic_load_n(&gProxyDiagFn, __ATOMIC_ACQUIRE))
-            fn(&pSt, &pInf, &pQ, &pAsl, &pPm, &pBack, &sRc, &pLog, &pReb, &rej);
+            fn(&pSt, &pInf, &pQ, &pAsl, &pPm, &pBack, &sRc, &pLog, &pReb, &rej, &pExtra);
           const uint8_t ph = __atomic_load_n(&gWdPhase, __ATOMIC_ACQUIRE);
           const char *lf = __atomic_load_n(&gLastLiveFail, __ATOMIC_ACQUIRE);
           if (ph == 2u) {
@@ -1526,12 +1528,12 @@ bool Sm8750UsbHost::start(IOService *provider)
                   __atomic_load_n(&gLastPortSc1, __ATOMIC_ACQUIRE),
                   lf ? lf : "", rej ? rej : "", pf ? pf : "", sw ? sw : "");
           }
-          panic("wd1 s=%u p=%u h=%u/%u/%u/%u v=%d/%u pSt=%u/%u/%u/%u/%u sRc=%#x log=%#x",
+          panic("wd1 s=%u p=%u h=%u/%u/%u/%u v=%d/%u pSt=%u/%u/%u/%u/%u/%u sRc=%#x log=%#x e=%#x",
                 hs, ps, gPort.pm.asleep ? 1u : 0u, gPort.pm.suspending ? 1u : 0u,
                 gPort.pm.suspended ? 1u : 0u, gPort.pm.ackPending ? 1u : 0u,
                 __atomic_load_n(&gLastVbusCutRc, __ATOMIC_ACQUIRE),
                 __atomic_load_n(&gLastDownOk, __ATOMIC_ACQUIRE),
-                pSt, pInf, pQ, pAsl, pPm, sRc, pLog);
+                pSt, pInf, pQ, pAsl, pPm, pReb, sRc, pLog, pExtra);
         },
         nullptr);
     gSleepWdNotifier = registerSleepWakeInterest(

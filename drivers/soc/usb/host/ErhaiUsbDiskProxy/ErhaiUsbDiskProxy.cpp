@@ -36,7 +36,7 @@ void sm8750_usbhost_reset_live_step(void);
 void sm8750_usbhost_set_proxy_diag_fn(void (*fn)(uint32_t *state, uint32_t *inFlight, uint32_t *queued,
                                                  uint32_t *pmAsleep, uint32_t *pmCalls, uint32_t *backend,
                                                  int32_t *sleepSyncRc, uint32_t *pmLog,
-                                                 uint32_t *rebinds, const char **rejWhy));
+                                                 uint32_t *rebinds, const char **rejWhy, uint32_t *extra));
 }
 
 namespace {
@@ -608,7 +608,7 @@ public:
     static void fillDiag(uint32_t *state, uint32_t *inFlight, uint32_t *queued,
                          uint32_t *pmAsleep, uint32_t *pmCalls, uint32_t *backend,
                          int32_t *sleepSyncRc, uint32_t *pmLog,
-                         uint32_t *rebinds, const char **rejWhy);
+                         uint32_t *rebinds, const char **rejWhy, uint32_t *extra);
     static void workerMain(void *arg, wait_result_t);
 
     bool initWithFirstBackend(IOBlockStorageDevice *dev, IOService *owner);
@@ -660,7 +660,8 @@ private:
                                   IOStorageAttributes *attributes, const IOStorageCompletion &comp);
     void runSleepOff();
     void runCandidateVerify();
-    void runReplay();
+    volatile uint8_t fSleepSub = 0;
+    uint32_t runReplay(uint32_t maxItems = 0);
 };
 
 OSDefineMetaClassAndStructors(ErhaiUsbDiskProxy, IOBlockStorageDevice)
@@ -682,7 +683,7 @@ void ErhaiUsbDiskProxy::prepareForVbusCut() {
 void ErhaiUsbDiskProxy::fillDiag(uint32_t *state, uint32_t *inFlight, uint32_t *queued,
                                  uint32_t *pmAsleep, uint32_t *pmCalls, uint32_t *backend,
                                  int32_t *sleepSyncRc, uint32_t *pmLog,
-                                 uint32_t *rebinds, const char **rejWhy) {
+                                 uint32_t *rebinds, const char **rejWhy, uint32_t *extra) {
     ErhaiUsbDiskProxy *p = __atomic_load_n(&gProxy, __ATOMIC_ACQUIRE);
     if (!p) {
         if (state) *state = 0xff;
@@ -698,6 +699,14 @@ void ErhaiUsbDiskProxy::fillDiag(uint32_t *state, uint32_t *inFlight, uint32_t *
     if (pmLog) *pmLog = __atomic_load_n(&p->fStatPmLog, __ATOMIC_RELAXED);
     if (rebinds) *rebinds = __atomic_load_n(&p->fPm.rebinds, __ATOMIC_RELAXED);
     if (rejWhy) *rejWhy = p->fRejectWhy;
+    if (extra) {
+        const uint32_t sub = __atomic_load_n(&p->fSleepSub, __ATOMIC_RELAXED);
+        const uint32_t sb = __atomic_load_n(&p->fSyncBusy, __ATOMIC_RELAXED) ? 1u : 0u;
+        const uint32_t nw = __atomic_load_n(&p->fWrapFree, __ATOMIC_RELAXED) ? 0u : 1u;
+        const uint32_t sr = __atomic_load_n(&p->fPmSleepReq, __ATOMIC_RELAXED) ? 1u : 0u;
+        const uint32_t ap = __atomic_load_n(&p->fPmAckPending, __ATOMIC_RELAXED) ? 1u : 0u;
+        *extra = (sub & 0xffu) | (sb << 8) | (nw << 9) | (sr << 10) | (ap << 11);
+    }
 }
 
 bool ErhaiUsbDiskProxy::readyForVbusCut() {
@@ -1155,32 +1164,53 @@ void ErhaiUsbDiskProxy::onBackendTerminated(IOService *owner) {
 
 void ErhaiUsbDiskProxy::runSleepOff() {
     sm8750_usbhost_set_proxy_step(2);  // proxy runSleepOff
-    // Flush any queued Online burst I/O before freezing so APFS transactions complete cleanly.
+    __atomic_store_n(&fSleepSub, 1u, __ATOMIC_RELAXED);
+    // Bound pre-freeze Online drain by time (2 s) and initial queue snapshot so post-wake
+    // background write bursts can never starve sleep entry or spin forever at step 42.
     uint64_t qDeadline = 0;
-    clock_interval_to_deadline(kDrainTimeoutMs, kMillisecondScale, &qDeadline);
-    for (;;) {
+    clock_interval_to_deadline(2000, kMillisecondScale, &qDeadline);
+    IOLockLock(fLock);
+    IOSimpleLockLock(fSlotLock);
+    uint32_t budget = (fPm.state == ProxyStateMachine::State::Online) ? fPm.queued : 0u;
+    IOSimpleLockUnlock(fSlotLock);
+    IOLockUnlock(fLock);
+    while (budget > 0 && mach_absolute_time() < qDeadline) {
+        __atomic_store_n(&fSleepSub, 1u, __ATOMIC_RELAXED);
         IOLockLock(fLock);
         IOSimpleLockLock(fSlotLock);
         const bool needDrain = fPm.state == ProxyStateMachine::State::Online && fPm.queued > 0 && fBackend;
         const bool canSend = (fWrapFree != nullptr && !fSyncBusy && fPm.inFlight < fMaxQd);
+        const uint32_t step = needDrain ? (fPm.queued < budget ? fPm.queued : budget) : 0u;
         IOSimpleLockUnlock(fSlotLock);
-        if (!needDrain) {
-            IOLockUnlock(fLock);
-            break;
-        }
         IOLockUnlock(fLock);
+        if (!needDrain) break;
         if (canSend) {
-            runReplay();
+            __atomic_store_n(&fSleepSub, 2u, __ATOMIC_RELAXED);
+            const uint32_t sent = runReplay(step);
+            if (sent == 0) {
+                uint64_t nap = 0;
+                clock_interval_to_deadline(10, kMillisecondScale, &nap);
+                if (nap > qDeadline) nap = qDeadline;
+                IOLockLock(fLock);
+                (void)IOLockSleepDeadline(fLock, &fDrainWait, nap, THREAD_UNINT);
+                IOLockUnlock(fLock);
+            } else {
+                budget = (sent < budget) ? (budget - sent) : 0u;
+            }
         } else {
+            __atomic_store_n(&fSleepSub, 3u, __ATOMIC_RELAXED);
+            uint64_t nap = 0;
+            clock_interval_to_deadline(10, kMillisecondScale, &nap);
+            if (nap > qDeadline) nap = qDeadline;
             IOLockLock(fLock);
-            const bool timedOut = getInFlightLocked() > 0 &&
-                IOLockSleepDeadline(fLock, &fDrainWait, qDeadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+            (void)IOLockSleepDeadline(fLock, &fDrainWait, nap, THREAD_UNINT);
             IOLockUnlock(fLock);
-            if (timedOut) break;
         }
     }
+    __atomic_store_n(&fSleepSub, 4u, __ATOMIC_RELAXED);
     IOLockLock(fLock);
     if (!fPm.beginFreeze()) {
+        __atomic_store_n(&fSleepSub, 5u, __ATOMIC_RELAXED);
         const bool keepStep = (fPm.state == ProxyStateMachine::State::Suspended && fPm.syncOk);
         const bool ack = fPmAckPending;
         fPmAckPending = false;
@@ -1318,15 +1348,15 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
         IOLockWakeup(fLock, &fOnlineWait, true);
         IOLockUnlock(fLock);
         sm8750_usbhost_set_wake_step(32);
+        note("wake disk identity VERIFIED (rebind #%u, xid %llu); replaying queued I/O",
+             fPm.rebinds, (unsigned long long)fSaved->apfs[0].xid);
+        runReplay();
+        sm8750_usbhost_set_wake_step(33);
         if (!parseFlagArg("erhai-usb-no-usb-pm")) {
             if (IOService *usbPmParent = findUsbPmParent(candDev)) {
                 (void)usbPmParent->addPowerChild(this);
             }
         }
-        sm8750_usbhost_set_wake_step(33);
-        note("wake disk identity VERIFIED (rebind #%u, xid %llu); replaying queued I/O",
-             fPm.rebinds, (unsigned long long)fSaved->apfs[0].xid);
-        runReplay();
         sm8750_usbhost_set_wake_step(34);
         sm8750_usbhost_wake_done();
         sm8750_usbhost_reset_live_step();
@@ -1345,12 +1375,14 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
     if (ack) acknowledgeSetPowerState();
 }
 
-void ErhaiUsbDiskProxy::runReplay() {
+uint32_t ErhaiUsbDiskProxy::runReplay(uint32_t maxItems) {
+    uint32_t sent = 0;
     IOLockLock(fLock);
     for (;;) {
         IOSimpleLockLock(fSlotLock);
-        const bool more = (fPm.state == ProxyStateMachine::State::Replaying ||
-                           fPm.state == ProxyStateMachine::State::Online) &&
+        const bool capped = (maxItems != 0 && sent >= maxItems);
+        const bool more = !capped && (fPm.state == ProxyStateMachine::State::Replaying ||
+                                      fPm.state == ProxyStateMachine::State::Online) &&
                           fPm.queued > 0 && fBackend && fWrapFree && !fSyncBusy && fPm.inFlight < fMaxQd;
         if (!more) {
             if (fPm.state == ProxyStateMachine::State::Replaying && fPm.queued == 0) fPm.finishReplay();
@@ -1361,6 +1393,7 @@ void ErhaiUsbDiskProxy::runReplay() {
         fQHead = (fQHead + 1) % kQueueCap;
         --fPm.queued;
         IOSimpleLockUnlock(fSlotLock);
+        ++sent;
         IOLockWakeup(fLock, &fQueueSpaceWait, true);
         const IOReturn r = dispatchDirectLocked(q.buffer, q.block, q.count, q.hasAttr ? &q.attr : nullptr, q.comp);
         if (r != kIOReturnSuccess) {
@@ -1380,6 +1413,7 @@ void ErhaiUsbDiskProxy::runReplay() {
     if (online) IOLockWakeup(fLock, &fOnlineWait, true);
     IOLockUnlock(fLock);
     if (ack) acknowledgeSetPowerState();
+    return sent;
 }
 
 void ErhaiUsbDiskProxy::workerMain(void *arg, wait_result_t) {
