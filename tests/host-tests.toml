@@ -2092,3 +2092,8 @@ for h in IOKit/IOLib.h IOKit/IOService.h IOKit/IOTypes.h IOKit/hidevent/IOHIDEve
 done
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/hid -Idrivers/common/hid/tests -Idrivers/soc/thermal -Idrivers/soc/power drivers/common/hid/tests/hid_sensor_host.cpp -o "$OUT/t" && "$OUT/t"
 '''
+
+[[test]]
+name = "erhai-usb-disk-proxy"
+paths = ["drivers/soc/usb/host/ErhaiUsbDiskProxy/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/ErhaiUsbDiskProxy drivers/soc/usb/host/ErhaiUsbDiskProxy/tests/proxy_core_host.cpp -o $OUT/t && $OUT/t"

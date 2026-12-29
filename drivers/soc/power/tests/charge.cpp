@@ -863,6 +863,34 @@ int main() {
         // A restarted firmware starts with the boost off: detection is enabled again.
         r.m.firmwareReset(); at = r.mark(); r.tick();
         assert(r.find(OtgAp, 1, at) >= 0 && r.find(OtgSwitch, 1, at) >= 0 && !r.m.otgVbus);
+        // Sleep VBUS cut: cuts 5 V immediately while otgRequest stays true, blocks re-enable while held,
+        // and restores 5 V on wake even if the firmware dropped otgRequest during the cut (still refusing
+        // when the port is known empty or switched away from a peripheral).
+        {
+            Sim v; v.m.otgBoostMa = 1250; v.tick(); v.f.usb.online = false;
+            v.m.otgRequest = true; v.run(8000);
+            assert(v.m.otgVbus);
+            v.m.otgSleepCut = true; at = v.mark(); v.tick();
+            assert(v.seq(at, {{true, OtgVbus, 0}}) && !v.m.otgVbus);
+            at = v.mark(); v.run(12000);
+            assert(v.count(OtgVbus, at) == 0 && !v.m.otgVbus);   // never re-enabled while asleep
+            v.m.otgRequest = false; v.f.port.known = true; v.f.port.connected = true; v.f.port.peripheral = true;
+            v.m.otgSleepCut = false; v.m.otgWakeRestore = true; at = v.mark(); v.run(8000);
+            assert(v.find(OtgMa, 1250, at) >= 0 && v.find(OtgVbus, 1, at) >= 0 && v.m.otgVbus && v.m.otgWakeRestore);
+            v.m.otgRequest = true; v.tick(); assert(v.m.otgVbus && !v.m.otgWakeRestore);
+            // Bus-powered enclosure transiently reporting !connected/!peripheral while 5 V is cut
+            // must still restore 5 V on wake so re-enumeration can happen.
+            v.m.otgSleepCut = true; v.tick(); assert(!v.m.otgVbus);
+            v.m.otgRequest = false;
+            v.f.port.connected = false; v.f.port.peripheral = false; v.f.usb.online = false;
+            v.m.otgSleepCut = false; v.m.otgWakeRestore = true; at = v.mark(); v.run(8000);
+            assert(v.find(OtgVbus, 1, at) >= 0 && v.m.otgVbus && v.m.otgWakeRestore);
+            // Charger/source plugged in during sleep: cancels wake restore and never turns 5 V on.
+            v.m.otgSleepCut = true; v.tick(); assert(!v.m.otgVbus);
+            v.m.otgRequest = false; v.f.usb.known = true; v.f.usb.online = true;
+            v.m.otgSleepCut = false; v.m.otgWakeRestore = true; at = v.mark(); v.run(8000);
+            assert(v.count(OtgVbus, at) == 0 && !v.m.otgVbus && !v.m.otgWakeRestore);
+        }
         // Without a positive board limit (otgBoostMa == 0) nothing of this is written.
         Sim n; n.m.otgRequest = true; n.run(20000);
         assert(n.count(OtgAp) == 0 && n.count(OtgVbus) == 0 && n.count(OtgMa) == 0);

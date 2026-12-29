@@ -36,6 +36,15 @@ enum Step : uint8_t {
   kPortEnabled = 9,   // a root port enabled after its reset
   kDevice = 10,       // a USB device enumerated
   kReturn = 11,       // the loan ending: Apple's stop, then device mode
+  kVbusCutGccFail = 12,   // VBUS-cut sleep: sleepPowerDown failed, VBUS cut
+  kVbusCutVbusFail = 13,  // VBUS-cut sleep: erhai_power_sleep_vbus(true) failed
+  kVbusCut = 14,          // VBUS-cut sleep: xHCI stopped, clocks gated, VBUS cut
+  kVbusWakeTry = 15,      // VBUS-cut wake: restoring 5 V VBUS
+  kVbusWakeEnodev = 16,   // wake VBUS restore returned -19 (ENODEV)
+  kVbusWakeTimeout = 17,  // wake VBUS restore returned -60 (ETIMEDOUT)
+  kVbusWakeIo = 18,       // wake VBUS restore returned other error (-5 / EIO)
+  kVbusWakeOk = 19,       // wake VBUS restored (0), restoring clocks/PHY
+  kVbusLiveUp = 20,       // wake liveUp() entered
 };
 constexpr uint8_t kStepMask = 0x3f, kHalted = 0x40, kPanicked = 0x80;
 constexpr unsigned kBytes = 4, kTickMs = 500;
@@ -49,8 +58,24 @@ inline const char *stepName(uint8_t step)
       "idle", "loan begun", "gadget release asked", "controller released", "DWC3 host switch",
       "Apple xHCI starting", "Apple xHCI running", "root port connected", "root port in reset", "root port enabled",
       "device enumerated", "loan returning",
+      "vbus cut GCC fail", "vbus cut VBUS fail", "vbus cut sleep",
+      "vbus wake try", "vbus wake ENODEV", "vbus wake ETIMEDOUT", "vbus wake IO err",
+      "vbus wake ok", "vbus wake liveUp",
   };
   step &= kStepMask;
+  static const char *const proxyNames[] = {
+      "proxy kOff enter", "proxy runSleepOff", "proxy drain wait", "proxy drain abort",
+      "proxy doSync call", "proxy readId call", "proxy finishSync", "proxy close call",
+      "proxy ack call",
+  };
+  if (step >= 41 && step <= 49) return proxyNames[step - 41];
+  static const char *const hostSleepNames[] = {
+      "host kOff enter", "host suspend enter", "host proxy not ready", "host liveDown enter",
+      "host appleDown done", "host sleepPowerDown", "host vbusCut enter", "host vbusCut ok",
+      "host vbusCut VBUS err", "host vbusCut GCC err", "host finishSuspend ack", "host wake enter",
+      "host wake vbus ok",
+  };
+  if (step >= 50 && step <= 62) return hostSleepNames[step - 50];
   return step < sizeof names / sizeof names[0] ? names[step] : "?";
 }
 

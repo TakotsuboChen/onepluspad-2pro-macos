@@ -76,6 +76,8 @@ struct ChargeModel {
     bool otgReady = false;            // source detection enabled since the service came up
     bool otgVbus = false;             // the boost as last acknowledged
     bool otgMaTried = false;          // the current limit was written (a refusal is not retried, as in Linux)
+    bool otgSleepCut = false;         // external-root s2idle cut: keep 5 V OTG boost off across sleep
+    bool otgWakeRestore = false;      // restore 5 V OTG boost after sleep cut if partner is still a UFP
     BatteryLimit limit;
 
     // Linux drivers/power/supply/qcom_battmgr.c (CHARGE_CTRL_END_THR_MIN..MAX,
@@ -127,6 +129,7 @@ struct ChargeModel {
         ppsRestart = pump.open && pump.kind == PumpWant::Pps;
         // A restarted firmware starts with the boost off and source detection disabled.
         otgRequest = otgReady = otgVbus = otgMaTried = false;
+        otgWakeRestore = false;
     }
     // After a system sleep the firmware may have changed anything.
     void wake(uint64_t slept) {
@@ -147,7 +150,10 @@ struct ChargeModel {
             if (w.lever == QcDetect) levers.applied[Qc] = {};
             if (w.lever == PpsMa) supply.ppsMa = uint16_t(w.value);
             if (w.lever == OtgSwitch) otgReady = true;
-            if (w.lever == OtgVbus) { otgVbus = w.value != 0; if (!otgVbus) otgMaTried = false; }
+            if (w.lever == OtgVbus) {
+                otgVbus = w.value != 0;
+                if (!otgVbus) otgMaTried = false;
+            }
         } else {
             levers.applied[w.lever] = {};
             levers.retryAt[w.lever] = now + Levers::retryMs;
@@ -176,7 +182,9 @@ struct ChargeModel {
         // While the port sources VBUS the bus is ours, not a supply: charging
         // sees no input (Linux: buck_online = online && !otg_request).
         Facts f = in;
-        if (otgBoostMa && otgRequest) f.usb.online = false;
+        if (otgWakeRestore && (otgRequest || (f.usb.known && f.usb.online)))
+            otgWakeRestore = false;
+        if (otgBoostMa && (otgRequest || (otgWakeRestore && !otgSleepCut))) f.usb.online = false;
         const Source s = classify(f, fixedMv);
         scriptEnded(now);
         noteSvoocEvidence(f);
@@ -291,12 +299,12 @@ private:
     Write otgWrite(bool first, uint64_t now) const {
         if (!otgBoostMa || levers.script.active()) return {};
         auto ready = [&](Lever l) { return now >= levers.retryAt[l]; };
-        if (first) return !otgRequest && otgVbus && ready(OtgVbus) ? Write{true, OtgVbus, 0} : Write{};
+        if (first) return ((!(otgRequest || otgWakeRestore)) || otgSleepCut) && otgVbus && ready(OtgVbus) ? Write{true, OtgVbus, 0} : Write{};
         if (!otgReady) {
             if (!levers.same(OtgAp, 1)) return ready(OtgAp) ? Write{true, OtgAp, 1} : Write{};
             return ready(OtgSwitch) ? Write{true, OtgSwitch, 1} : Write{};
         }
-        if (!otgRequest || otgVbus || supply.pump.open || supply.pump.closing) return {};
+        if (otgSleepCut || !(otgRequest || otgWakeRestore) || otgVbus || supply.pump.open || supply.pump.closing) return {};
         if (!otgMaTried) return Write{true, OtgMa, otgBoostMa};
         return ready(OtgVbus) ? Write{true, OtgVbus, 1} : Write{};
     }

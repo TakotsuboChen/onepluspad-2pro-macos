@@ -50,6 +50,13 @@ static uint64_t chargeState;
 static bool inputSuspend;
 static bool pdStop;
 static bool refreshNow;
+static bool sleepVbusPending;
+static bool sleepVbusCutReq;
+static bool sleepVbusHadVbus;
+static bool sleepVbusForceWrite;
+static uint32_t sleepVbusSeq, sleepVbusDone;
+static int sleepVbusResult;
+static int sleepVbusWait;
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
@@ -631,6 +638,7 @@ static void telemetry(uint64_t clock) {
     d->setObject("UCSIQuarantined", session.contract.quarantined ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGRequest", m.otgRequest ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGVbus", m.otgVbus ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("OTGSleepCut", m.otgSleepCut ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGSourceDetection", m.otgReady ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("InputSuspendRequested", __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("InputSuspended", m.supply.suspended ? kOSBooleanTrue : kOSBooleanFalse);
@@ -663,15 +671,75 @@ static void charge(uint64_t now) {
         const LeverAddress &a = leverAddress[m.levers.pending.lever];
         const bool ours = m.levers.inFlight && w.tag == m.levers.pending.lever + 1 &&
             w.opcode == a.opcode && w.property == a.property && w.value == m.levers.pending.value;
-        if (ours) m.ack(b.last_set_result, now);
+        if (ours) {
+            const Lever doneLever = m.levers.pending.lever;
+            m.ack(b.last_set_result, now);
+            if (doneLever == OtgVbus) {
+                IOLockLock(runtime.lock);
+                if (sleepVbusPending) {
+                    const bool wantOff = sleepVbusCutReq;
+                    if (b.last_set_result != 0) {
+                        sleepVbusResult = -5;  // EIO
+                        sleepVbusPending = false;
+                        sleepVbusDone = sleepVbusSeq;
+                        IOLockWakeup(runtime.lock, &sleepVbusWait, true);
+                    } else if (wantOff ? !m.otgVbus : m.otgVbus) {
+                        sleepVbusResult = 0;
+                        sleepVbusPending = false;
+                        sleepVbusDone = sleepVbusSeq;
+                        IOLockWakeup(runtime.lock, &sleepVbusWait, true);
+                    }
+                }
+                IOLockUnlock(runtime.lock);
+            }
+        }
         s.decideAfter = b.cycles_done + (b.refresh_wanted ? 2 : 1);
     }
+    IOLockLock(runtime.lock);
+    const bool vbusUrgent = sleepVbusPending;
+    const bool vbusCutNow = sleepVbusCutReq;
+    const bool vbusForce = sleepVbusForceWrite;
+    if (vbusUrgent && !vbusCutNow && vbusForce) sleepVbusForceWrite = false;
+    IOLockUnlock(runtime.lock);
+    if (vbusUrgent) {
+        m.otgSleepCut = vbusCutNow;
+        if (vbusCutNow) {
+            m.levers.retryAt[OtgVbus] = 0;
+            if (!m.otgVbus) {
+                IOLockLock(runtime.lock);
+                if (sleepVbusPending) {
+                    sleepVbusResult = 0;
+                    sleepVbusPending = false;
+                    sleepVbusDone = sleepVbusSeq;
+                    IOLockWakeup(runtime.lock, &sleepVbusWait, true);
+                }
+                IOLockUnlock(runtime.lock);
+            }
+        } else {
+            // Wake restore always issues a real {0x33, 24}=1 write once (never trust cached otgVbus).
+            m.levers.retryAt[OtgVbus] = 0;
+            m.levers.retryAt[OtgAp] = 0;
+            m.levers.retryAt[OtgSwitch] = 0;
+            m.otgWakeRestore = true;
+            if (vbusForce) m.otgVbus = false;
+        }
+    }
     if (m.levers.inFlight || b.queued || b.set_in_flight || s.readingPdos ||
-        b.cycles_done == s.decided || b.cycles_done < s.decideAfter) return;
+        (!vbusUrgent && (b.cycles_done == s.decided || b.cycles_done < s.decideAfter))) return;
     s.decided = b.cycles_done;
     const Facts f = facts(now);
     const bool wasOnline = m.online;
     const Write w = m.decide(f, now);
+    if (vbusUrgent && !vbusCutNow && f.usb.known && f.usb.online) {
+        IOLockLock(runtime.lock);
+        if (sleepVbusPending) {
+            sleepVbusResult = -19;  // ENODEV: external charger/source connected during sleep
+            sleepVbusPending = false;
+            sleepVbusDone = sleepVbusSeq;
+            IOLockWakeup(runtime.lock, &sleepVbusWait, true);
+        }
+        IOLockUnlock(runtime.lock);
+    }
     if (f.usb.known) usbDecided = true;
     if (w.valid) {
         const LeverAddress &a = leverAddress[w.lever];
@@ -722,7 +790,7 @@ static void pump(uint64_t now) {
     IOLockUnlock(runtime.lock);
     if (s.notified && s.refreshed + notifiedPeriodMs < s.refresh) s.refresh = s.refreshed + notifiedPeriodMs;
     s.notified = false;
-    if (recheck) s.refresh = 0;
+    if (recheck) { s.refresh = 0; s.decideAfter = b.cycles_done; }
     if (__atomic_exchange_n(&portOwner.done, false, __ATOMIC_ACQ_REL)) s.port.acknowledge(0);
     if (s.port.next(now, bytes) && sm8750_adsp_send(runtime.channel, bytes, UsbcPan::kRequestBytes)) s.port.unsent();
     if (s.subscribe) {
@@ -957,6 +1025,7 @@ static void worker(void *, wait_result_t) {
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
             // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
+            if (sleepVbusPending) delay = 20;
             if (session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
@@ -1044,6 +1113,35 @@ static bool start(IOService *service) {
         IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
     return true;
 }
+}
+
+// Cut or restore the 5 V OTG boost across external-root s2idle (USB_OTG_VBUS_ENABLE {0x33, 24}).
+// Returns 0 when confirmed, -19 (ENODEV) if no channel or partner gone, -5 (EIO) if refused, -60 (ETIMEDOUT).
+extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
+    IOLock *lock = __atomic_load_n(&erhaipower::snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return -19;
+    IOLockLock(lock);
+    if (!erhaipower::runtime.up || !erhaipower::runtime.channel) {
+        IOLockUnlock(lock);
+        return -19;
+    }
+    if (cut) erhaipower::sleepVbusHadVbus = erhaipower::session.model.otgVbus;
+    else erhaipower::sleepVbusForceWrite = true;
+    erhaipower::sleepVbusCutReq = cut;
+    erhaipower::sleepVbusPending = true;
+    erhaipower::sleepVbusResult = -60;
+    const uint32_t seq = ++erhaipower::sleepVbusSeq;
+    erhaipower::refreshNow = true;
+    erhaipower::signal();
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    while (erhaipower::sleepVbusDone != seq &&
+           IOLockSleepDeadline(lock, &erhaipower::sleepVbusWait, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+    }
+    const int rc = erhaipower::sleepVbusDone == seq ? erhaipower::sleepVbusResult : -60;
+    if (erhaipower::sleepVbusDone != seq) erhaipower::sleepVbusPending = false;
+    IOLockUnlock(lock);
+    return rc;
 }
 
 extern "C" uint64_t erhai_power_charge_state(void) {
