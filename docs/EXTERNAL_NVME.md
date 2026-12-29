@@ -89,6 +89,10 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 
 ## 同步上游（维护与二开参考）
 
+本仓库已配置 `.github/workflows/sync-upstream.yml`（每天定时与手动触发）：自动快进同步 `main`/`dev`、在临时分支试 `rebase external-usb-nvme`、检查双语 README 横幅并跑通 5 项宿主单测；若遇到冲突或未配置含 `Workflows` 写权限的 `SYNC_TOKEN` Secret，会暂停推送并在本仓库开一条提醒 Issue。
+
+本地手动同步：
+
 ```bash
 git remote add upstream https://github.com/yzddmr6/onepluspad-2pro-macos.git
 git fetch upstream
