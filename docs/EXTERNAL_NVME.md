@@ -1,28 +1,61 @@
-# 外置 USB-C NVMe 启动分支说明 / External USB-C NVMe Branch Guide
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# 外置 USB-C NVMe 软分叉完整指南 / External USB-C NVMe Guide
 
-本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉（Soft Fork）**。
+本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉（Soft Fork）**，目标是在**不破坏平板内置 Android 数据、不修改内置系统分区布局**的前提下，让一加平板 2 Pro / OPPO Pad 4 Pro / OnePlus Pad 3 从外置 USB-C NVMe 固态硬盘原生运行 macOS，并保持与上游一致的安装、OTA 更新与恢复体验。
 
-- **`main` / `dev`**：与上游严格保持快进同步，不含任何自定义修改。
-- **`external-usb-nvme`**：基于上游 `dev` 叠加的**外置 USB-C NVMe 启动补丁栈**（仅 3 个独立提交，跟随上游 `dev` 定期 `rebase`）。
-
-> **重要提示**：上游维护者已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 中明确说明**不收录外置硬盘启动**（以免增加第二套安装、更新与恢复路径的维护成本），同时将通用的 5 Gbps 限速修复（`#1051` → `e1520327` / `d580cd27`）合入 `dev` 随 `1.1.0` 发布。  
-> **与外置硬盘启动相关的问题请在本仓库提交 Issue，不要提交到上游官方仓库。**
+> **重要提示**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 中明确说明不收录外置硬盘启动（以免维护两套安装与恢复路径）。  
+> **所有与外置 USB-C NVMe 启动、断电休眠或本分支更新器相关的问题，请在[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/issues) 提交，不要提交到上游官方仓库。**
 
 ---
 
-## 与上游 `dev` 的全部差异（仅 3 个提交）
+## 与上游内置 UFS 版的对比
 
-| 顺序 | 提交内容 | 上游状态 |
+| 维度 | 上游 `yzddmr6/onepluspad-2pro-macos` | 本分支 `external-usb-nvme` |
 | :--- | :--- | :--- |
-| 1 | `image/system_disk.py` + `tests/image/test_external_disk.py`：新增 `verify_external_target()` 与 `write_external_disk()`，支持将 512 B 扇区双 APFS GPT 系统盘安全写入 Linux USB 整盘设备 | 仅本分支维护 |
-| 2 | `Sm8750ExternalRoot.h`、`NativeUfs`、`RootLayout.h`、`NativeRamBlock`：在内置 LUN 0 无 `macos` 分区时保持 UFS 只读就绪（供 ADSP/Wi-Fi/蓝牙/传感器/`macos_nvram` 使用），并跳过空的易失 Data 盘 | `#1049` 已关闭，本分支维护 |
-| 3 | `UsbHostSleep.h`、`Sm8750UsbHost`、`Sm8750XhciHost`、`XhciSleepProp.h`：`s2idle` 期间经 U3 + `CMD_CSS`/`CMD_CRS` + `IOPlatformWakeAction`（优先级 `40000u`）保持 xHCI 主机状态不断连 | `#1050` 评审中；上游合入后下次 `rebase` 移除 |
-
-（原本的 `force_gen1 = true` 5 Gbps 限速补丁已被上游吸收到 `dev`，本分支直接继承上游版本，不再重复携带。）
+| **macOS 系统盘位置** | 内置 UFS `macos` 分区 | 外置 USB-C NVMe 整盘（512 B 扇区 GPT） |
+| **是否改动内置 Android 数据** | 全新安装需重分区并清空 | 支持保留内置 Android（仅在内置 `macos_esp` 放置引导） |
+| **存储链路与速度** | 内置 UFS（顺序读约 4.35 GB/s） | USB 3.2 Gen 1（5 Gbps 限速，实测约 400–450 MB/s） |
+| **深度休眠（`s2idle`）** | 约 2% / 晚 | 睡眠自动切断 USB-C 5 V VBUS + 盘代理冻结/验 `xid` 续播；实测 51 分钟掉电 `0%`（`65% -> 65%`，DDR 驻留 `99.85%`） |
+| **OTA 在线更新** | `ErhaiStatus` → 启动菜单 → `installer.img` | **完全一致**，端点指向本仓库 Releases（仅跟踪正式版） |
+| **首次图形化安装** | `installer.img` 触控向导 | 目标对齐上游：同构 `installer.img`（当前支持图形化外置 OTA，全新外置安装入口持续完善中） |
 
 ---
 
-## 快速上手
+## 硬件准备
+
+1. **平板型号**：一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）或 OnePlus Pad 3（OPD2415），已解锁 Bootloader。
+2. **外置 USB-C NVMe 硬盘盒与 SSD**：
+   - 建议使用支持 **512 B 逻辑扇区**的 M.2 NVMe SSD（容量 **≥ 24 GiB**，日常推荐 ≥ 128 GiB）；
+   - 硬盘盒建议选用支持**关闭桥接芯片自动休眠（Idle/Standby Sleep）**的常见主控（如 RTL9210B 类桥接芯片）并搭配稳定的 USB-C 数据线。避免使用会自行断链掉盘且不支持禁用的硬盘盒固件。
+   - **重要**：连接至 USB-C 的外置盘在**全新写入**时会清空该外置盘全部数据，请提前备份外置盘资料。
+3. **电量与供电**：首次安装或执行 OTA 更新前建议保持平板电量 ≥ 30%，若使用扩展坞或外置盘功耗较高，建议优先确保连接可靠。
+
+---
+
+## 使用方式 A：与上游一致的图形化安装与 OTA 更新（推荐）
+
+本分支的 Release 与上游使用完全相同的 **7 个官方同构资产**（`erhai-prebuilt-{boot,host-tools,kernel,userland}.tar.zst`、`installer.img`、`prebuilt-manifest.json`、`PREBUILT-SHA256SUMS`），且更新源已切换至本仓库 Releases（仅识别纯净三段式正式版 `vMAJOR.MINOR.PATCH`，忽略 `prerelease`）。
+
+### 1. 日常 OTA 更新（体验与上游完全一致）
+
+1. 在 macOS 桌面右上角打开 **ErhaiStatus**，检测到本仓库新正式版后点击 **“重启并更新”**；
+2. 平板重启进入统一启动菜单，选择 **“安装与更新”**；
+3. 在触控界面点击 **“检查新版本”** → **“更新到 vX.Y.Z”**；
+4. 安装器自动识别外置 USB-C NVMe 系统盘（512 B 扇区 GPT + APFS 容器），**不会格式化或改动外置盘用户数据**；仅原子替换内置 `macos_esp` 中的引导文件（`BOOT.BIN` 自动备份为 `BOOT.PREV.BIN`）、`VERSION`、`UniXNU.efi` 与 `Ext4Dxe.efi`；
+5. 自动识别当前活动槽位（`boot_a` 或 `boot_b`），完成后重启直接进入新版本 macOS。
+
+### 2. 首次启动 / 进入安装环境
+
+1. 从本仓库 [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases) 下载 `installer.img`；
+2. 按上游 [`docs/INSTALL.md`](INSTALL.md#启动安装环境) 的步骤进入 `fastboot` 并临时启动 `installer.img`（`fastboot boot installer.img`）；
+3. 若使用已准备好的外置盘或通过本分支图形化外置模式安装，请在连接外置 NVMe 后按触控界面提示完成确认；
+4. **切勿误选清空内置全部数据的布局**，除非你确实希望同时重装内置 Android。
+
+---
+
+## 使用方式 B：进阶本地源码构建与写盘
+
+如果你希望从源码自行构建，或需要直接将 macOS 镜像写入空白外置 USB-C NVMe：
 
 ### 1. 拉取分支
 
@@ -33,25 +66,23 @@ cd onepluspad-2pro-macos-external-nvme
 
 ### 2. 写入外置 USB-C NVMe 系统盘
 
-`image/system_disk.py` 当前提供的是带多重安全校验的 **Python API**（暂未封装独立 CLI 子命令），在 Linux（或通过 usbipd 挂载 USB 盘的 WSL2）下调用 `write_external_disk()` 前请确认目标盘为整盘节点（如 `/dev/sdX`）：
+`image/system_disk.py` 提供带多重安全护栏的 Python API，在 Linux（或通过 `usbipd` 挂载 USB 盘的 WSL2）下调用前请先用 `lsblk -o NAME,TRAN,SIZE,MODEL,MOUNTPOINT` 核对整盘设备节点（如 `/dev/sdX`）：
 
-- 强制校验 USB 总线、整盘节点（拒绝分区节点）、未挂载、未作为 RAID/DM 底层、无活动 swap、逻辑扇区 512 B、容量 ≥ 24 GiB；
-- 持有 `O_EXCL` 独占锁，拒绝未确认的已有 GPT Disk GUID（需显式传入 `expected_disk_guid`），拒绝已有 MBR/LUKS/APFS/exFAT/NTFS/ext 签名；
+- 强制校验：USB 总线、整盘节点（拒绝分区节点）、未挂载、未作为 RAID/DM 底层、无活动 swap、逻辑扇区 512 B、容量 ≥ 24 GiB；
+- 持有 `O_EXCL` 独占锁，拒绝未经确认的已有 GPT Disk GUID（需显式传 `expected_disk_guid`），拒绝常见文件系统签名误覆盖；
 - 写后回读校验保护性 MBR 以及主/备 GPT CRC 与 Disk GUID。
-
-示例签名：
 
 ```python
 from pathlib import Path
 from image import system_disk
 
-# 先只读校验目标设备，确认 size / existing_gpt_guid
+# 先只读校验目标整盘，确认 size / existing_gpt_guid
 info = system_disk.verify_external_target("/dev/sdX")
 print(info)
 
-# os_image、uuids 与 mkapfs 取自 tools/build 的构建产物
+# os_image、uuids 与 mkapfs 取自 tools/build 构建产物
 system_disk.write_external_disk(
-    os_image=Path("path/to/macos-os.img"),  # 已有 NXSB 仅重排时可为 None
+    os_image=Path("path/to/macos-os.img"),
     device="/dev/sdX",
     uuids=uuids,
     mkapfs="path/to/mkapfs",
@@ -60,11 +91,9 @@ system_disk.write_external_disk(
 )
 ```
 
-> **警告**：写入会覆写目标整盘数据，操作前请务必用 `lsblk -o NAME,TRAN,SIZE,MODEL,MOUNTPOINT` 核对设备名。
+### 3. 构建启动镜像（ESP + 持久化模式）
 
-### 3. 构建启动镜像与持久化配置
-
-按上游 [`docs/BUILD.md`](BUILD.md) 准备输入与依赖后，使用持久化数据与 ESP 模式构建：
+按上游 [`docs/BUILD.md`](BUILD.md) 准备好依赖后：
 
 ```bash
 tools/build desktop --inputs /path/to/inputs --output /path/to/build \
@@ -72,45 +101,72 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
     --disk-size-mib <TARGET_MIB>
 ```
 
-（若使用其他已支持型号，请将 `--model` 替换为 `opd2415` 或 `opd2409`；不加 `--reset-after 0` 时默认会在 300 秒后复位。）
-
-- 将生成的 `BOOT.BIN` 放入内置 `macos_esp` 分区的 `/EFI/DARWIN/BOOT.BIN`（保留原有的 `IDENTITY.BIN` 不要覆盖）。
-- 详细主机端测试可在仓库根目录运行 `tests/image/test_external_disk.py` 以及 `tests/host-tests.toml` 中登记的相关测试项。
+（若为其他已支持型号，请替换 `--model` 为 `opd2415` 或 `opd2409`。）  
+将生成的 `BOOT.BIN` 写入内置 `macos_esp` 的 `/EFI/DARWIN/BOOT.BIN`（**保留原有的 `IDENTITY.BIN` 不要覆盖**）。
 
 ---
 
-## 已知限制与后续计划
+## 与上游的全部差异（薄补丁栈）
 
-1. **待机功耗偏高（目前保持 VBUS 不断电）**：`s2idle` 期间为了避免外置根盘掉线，USB-C OTG 5 V VBUS 保持供电；实测在 RTL9210B + PM9A1 硬盘盒（关闭盒体自动休眠固件配置）上约 3%/小时，高于内置 UFS（约 2%/晚）。**睡眠断 VBUS + `IOBlockStorageDevice` 代理方案正在独立实验分支验证，未完成真机测试前不并入本分支。**
-2. **未插盘启动兜底**：自动检测无盘并快速重启回 `UniXNU` 菜单的逻辑暂未合入本分支；启动前请保持外置硬盘已连接。
-3. **无独立命令行写盘器**：`image/system_disk.py` 的 CLI 封装待后续补齐。
+本分支仅在上游正式版之上维护 4 块高度内聚的修改（**不改动 `kernel.macho`、GPU、显示、Wi-Fi、音频与桌面用户态**）：
+
+| 模块 | 主要文件 | 作用与上游状态 |
+| :--- | :--- | :--- |
+| **外置写盘与安装/OTA** | `image/system_disk.py`、`tools/installer/{layout,boot_slot,tablet}.py`、`boot/installer/ui/ui.c`、`tests/` | 安全写入 512 B 扇区外置 USB GPT 系统盘；支持 `external-macos` / `linux-external-macos` 布局、A/B 槽位与外置盘无损 OTA |
+| **只读 UFS 与空 Data 盘**（`storage`） | `Sm8750ExternalRoot.h`、`NativeUfs.cpp`、`RootLayout.h`、`NativeRamBlock.cpp` | 内置 LUN 0 无 `macos` 分区时保持 UFS 只读就绪（供 ADSP/Wi-Fi/蓝牙/传感器/`macos_nvram`），跳过空的易失 Data 盘 |
+| **VBUS 断电深睡与磁盘代理**（`usb` / `power`） | `Sm8750UsbHost`、`Sm8750XhciHost`、`ErhaiUsbDiskProxy`、`ErhaiPower` | `s2idle` 前同步刷盘、冻结并校验 `xid`，切断 USB-C 5 V VBUS；唤醒复电重枚举校验 `xid` 后零错回放在途/排队写入，含无界 drain 修复与 PM 延迟重挂 |
+| **分支分流与云端 CI** | `boards/erhai/status-profile.json5`、`tools/build-support/prebuilt.py`、`tools/installer/tablet.py`、`.github/workflows/` | 更新端点指向本仓库并仅跟踪正式版；每日自动跟进上游 `main` 新正式版并跑宿主单测 |
+
+（原本的 DWC3 5 Gbps Gen 1 限速补丁已被上游合入 `dev`，随上游正式版发布后自动去重。）
 
 ---
 
-## 同步上游（维护与二开参考）
+## 真机实测数据与已知限制
 
-本仓库已配置 `.github/workflows/sync-upstream.yml`（每天定时与手动触发）：自动快进同步 `main`/`dev`、在临时分支试 `rebase external-usb-nvme`、检查双语 README 横幅并跑通 5 项宿主单测；若遇到冲突或未配置含 `Workflows` 写权限的 `SYNC_TOKEN` Secret，会暂停推送并在本仓库开一条提醒 Issue。
+### R20 长睡实测（外置 USB-C NVMe + 真·断电 `s2idle`）
 
-本地手动同步：
+- **测试条件**：手动触发 `Software Sleep`，连续休眠 **`3060.754 s`（51 分 0 秒）**，电源键唤醒，期间外置 SSD 指示灯完全熄灭（5 V VBUS 切断）。
+- **零崩溃 / 零重启**：`kern.boottime` 不变，`last_reset: an orderly restart`，`last_panic: none`，`driver cancels 0`，`rpmh-tx err:0`。
+- **深度休眠驻留率**：`cxsd` **99.83%**（`3055.645 s`）、`ddr` **99.85%**（`3056.307 s`）、`apss` **99.90%**（`3057.661 s`）。
+- **复电重枚举速度**：唤醒后 **`2.861 s`** 完成上电、重枚举与 `xid` 一致性校验（`rebind #1`）。
+- **I/O 与代理零错误**：`enqueued 6738 == replayed 6738`，`queued 0`，`inFlight 0`，`replayErr/completeErr/submitErr/syncTimeouts/wrapFull/lastSyncRc` 全为 `0`；累计读取 `9.76 GB`、写入 `712.66 MB` 零错误零重试。
+- **待机掉电**：入睡 `Charge: 65%` → 唤醒 `Charge: 65%`（整数掉电 **`0%`**，51 分钟折算 **`< 1.18%/h`**）。
+
+### 已知限制
+
+1. **吞吐上限为 USB 3.2 Gen 1（5 Gbps）**：受控制器信号稳定性与上游 `force_gen1` 约束，顺序读写低于内置 UFS，日常桌面开发与网页浏览流畅。
+2. **硬盘盒兼容性**：若使用会强制进入私有深度休眠且无法唤醒的桥接固件，可能导致唤醒重枚举超时或拒绝重挂。
+3. **自动 `Idle Sleep` 持续观察中**：上述 51 分钟实测为手动 `Software Sleep`；自动 `Idle Sleep` 与多次连续睡眠（`rebind #2+`）建议在实际使用中继续验证。
+4. **版本号规则**：`ErhaiStatus` 与安装器仅接受纯净三段式 `vMAJOR.MINOR.PATCH`；本分支没发布热修时与上游同号，若提前发布热修占号，则下次跟进上游时自动顺延 patch 位并在 Release Notes 中标明上游基线。
+
+---
+
+## 分支拓扑与给上游提 PR（完全隔离）
+
+- **`main` / `dev`**：与上游 `yzddmr6/onepluspad-2pro-macos` 严格快进同步，**不包含任何自定义提交**。
+- **`external-usb-nvme`**：默认发布分支，仅叠加外置启动补丁栈与本仓库自动化配置。
+- **给上游提交非外置启动功能 PR**：永远从 **`origin/dev`** 切出干净分支，不要从 `external-usb-nvme` 切：
 
 ```bash
-git remote add upstream https://github.com/yzddmr6/onepluspad-2pro-macos.git
-git fetch upstream
-
-git checkout main && git merge --ff-only upstream/main
-git checkout dev && git merge --ff-only upstream/dev
-git checkout external-usb-nvme && git rebase upstream/dev
+git fetch origin
+git checkout -b fix/your-topic origin/dev
+# ... 修改、提交、跑 tools/pr-check ...
+git push fork fix/your-topic
+# 在 GitHub 将 PR 目标设为 yzddmr6/onepluspad-2pro-macos 的 dev 分支
 ```
+
+上游合入后，本分支下次自动同步 rebase 时会自动消除重复补丁，补丁栈始终保持极简。
 
 ---
 
-## English Summary
+## 自动同步机制
 
-This repository is a **thin soft fork** of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos):
+`.github/workflows/sync-upstream.yml` 每天定时（`03:17 UTC` / `11:17 CST`）同步上游并执行外置 NVMe 宿主单测；若 rebase 产生冲突或单测失败，会**自动暂停并创建 Issue 提醒**，绝不强推或发布损坏版本。  
+云端全自动构建与 Release 流水线（`release-prebuilt.yml`）复用上游官方 Release 的未改组件、在 GitHub Actions `macos-26` 上仅重编 `storage` / `usb` / `power` 3 组 `.o`、并在 `ubuntu-latest` 上从纯开源依赖组装 `installer.img` 与校验门禁。
 
-- `main` and `dev` strictly fast-forward mirror upstream.
-- `external-usb-nvme` carries only three commits on top of upstream `dev`: (1) guarded raw 512 B USB disk writer helpers in `image/system_disk.py`, (2) read-only `NativeUfs` without an internal `macos` partition plus skipping an empty volatile Data disk (`#1049`), and (3) `s2idle` xHCI state preservation via U3 + `CMD_CSS`/`CMD_CRS` + `IOPlatformWakeAction` (`#1050`, still under upstream review). Upstream's merged `force_gen1 = true` cap (`e1520327` / `d580cd27`) is inherited directly.
-- Upstream closed `#1047` as out-of-scope (`not_planned`). Please open external-NVMe issues **in this fork**, not upstream.
-- Known caveat: `s2idle` keeps 5 V OTG VBUS powered to avoid dropping the root disk (~3%/h measured on an RTL9210B + PM9A1 enclosure with enclosure sleep disabled vs ~2%/overnight on internal UFS). An experimental VBUS-cut sleep proxy is kept separate pending hardware verification.
+---
 
-Licensed under `BSD-2-Clause-Patent` (`LICENSE`). Original copyright belongs to `yzddmr6` and contributors.
+## 故障回滚与排查
+
+1. **OTA 更新后无法启动**：进入恢复/Android 挂载内置 `macos_esp`，将 `EFI/DARWIN/BOOT.PREV.BIN` 改回 `BOOT.BIN` 即可秒回上一版本（**保留 `IDENTITY.BIN` 不要删改**）。
+2. **报告问题时请附上**：平板型号、活动槽位（`a`/`b`）、硬盘盒主控类型、Release 版本号、以及 `EFI/DARWIN` 下的相关日志/报错截图。
