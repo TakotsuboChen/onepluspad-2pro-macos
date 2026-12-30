@@ -365,5 +365,51 @@ class ExternalOtaTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'Only active slot A is supported'):
                         obj.read_tablet(sample)
 
+    def test_external_boot_args_passed_only_for_external(self):
+        import contextlib, runpy
+        bs_tablet = runpy.run_path(str(REPO / 'tools/build-support/tablet.py'))
+        self.assertEqual(bs_tablet['EXTERNAL_BOOT_ARGS'], ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=25'))
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            esp_root = td / 'esp'
+            (esp_root / 'EFI/DARWIN').mkdir(parents=True)
+            (esp_root / 'EFI/DARWIN/VERSION').write_text(json.dumps({'product': 'OnePlus Pad 2 Pro'}) + '\n')
+            inst = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+            inst.work = td / 'work'
+            inst.work.mkdir()
+            inst.args = mock.Mock(layout='android-macos')
+            inst.model = {'name': 'erhai', 'product': 'OnePlus Pad 2 Pro'}
+            inst.product = None
+            inst.transferred = mock.Mock()
+            inst.path = lambda p: td / 'dl'
+            inst.esp = lambda write=False, table=None: contextlib.nullcontext(esp_root)
+            calls = []
+            def fake_update(**kw):
+                calls.append(kw)
+                return {'files': {}}
+            inst.assembly = mock.Mock(return_value={'update': fake_update})
+            for ext in (True, False):
+                inst.external_macos = {'disk': '/dev/sdg'} if ext else None
+                inst.boot_components()
+            self.assertEqual([c['external'] for c in calls], [True, False])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            (td / 'boot-inputs').mkdir()
+            (td / 'boot-inputs/erhai-abl.dtb').write_bytes(b'DTB')
+            captured = []
+            fake_build = {
+                'digest': lambda _p: 'PIN',
+                'PIN': {'linux_boot': {'dtb_sha256': 'PIN'}},
+                'boot_arguments': lambda _o, _d, reset_after=0, boot_args=(): (captured.append(boot_args) or 'ARGS'),
+            }
+            with mock.patch('subprocess.run'):
+                bs_tablet['boot_files'](fake_build, td, td / 'd.json', td / 'i.json', td / 's.img', td / 't.tc',
+                                        td / 'p.img', {'main': {'volumes': [{'role': 1, 'uuid': 'U'}]}}, td / 'out',
+                                        extra_boot_args=bs_tablet['EXTERNAL_BOOT_ARGS'])
+                bs_tablet['boot_files'](fake_build, td, td / 'd.json', td / 'i.json', td / 's.img', td / 't.tc',
+                                        td / 'p.img', {'main': {'volumes': [{'role': 1, 'uuid': 'U'}]}}, td / 'out')
+            self.assertEqual(captured, [bs_tablet['EXTERNAL_BOOT_ARGS'], ()])
+
 if __name__ == '__main__':
     unittest.main()

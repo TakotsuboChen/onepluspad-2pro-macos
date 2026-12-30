@@ -440,7 +440,11 @@ def base_collection(kernelcache, output):
                    check=True, stdout=subprocess.DEVNULL)
 
 
-def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination, product=None):
+EXTERNAL_BOOT_ARGS = ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=25')
+
+
+def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination, product=None,
+               extra_boot_args=()):
     """BOOT.BIN and the boot_a image of the ESP route (tools/build pack_boot --esp, the parts from the prebuilt archives)."""
     names = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
     abl = output / 'boot-inputs/erhai-abl.dtb'
@@ -453,7 +457,7 @@ def boot_files(build, output, anchor, inventory, seed, trust, project, layout, d
                     '--shim', output / 'boot-inputs' / names['ESP_SHIM'], '--board-dtb', output / 'boot-inputs' / names['BOARD_DTB'],
                     '--root-image', anchor, '--trust-inventory', inventory, '--root-volume-uuid', system['uuid'],
                     '--data-seed', seed, '--trust-cache', trust, '--project-image', project,
-                    '--boot-args', build['boot_arguments'](output, True, reset_after=0),
+                    '--boot-args', build['boot_arguments'](output, True, reset_after=0, boot_args=extra_boot_args),
                     *(['--product', product] if product else []),
                     '--output', destination / 'boot.img', '--esp-bundle', destination / 'BOOT.BIN'],
                    check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'), stdout=subprocess.DEVNULL)
@@ -537,7 +541,7 @@ def scratch_filesystem(partition, offset, size, directory, key):
 
 
 def make_system(disk, size, grown, logical, layout, recipe, downloads, progress, out, stats, *, model=None, product=None,
-                prebuilt_source=None, sums=SUMS, apple_mirror=None, module=MODULE, programs=PROGRAMS):
+                prebuilt_source=None, sums=SUMS, apple_mirror=None, module=MODULE, programs=PROGRAMS, external=False):
     """Download into DOWNLOADS (the scratch filesystem) and make the system disk of SIZE bytes on the block device DISK (GROWN:
     build_volumes.system's), then the files that go with it on the ESP and in boot_a for a tablet whose system disk has LOGICAL
     bytes. Returns (the disk's layout, the ESP files' directory, the boot_a parts, VERSION's record, the Progress)."""
@@ -614,7 +618,9 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     # The kernel collection and BOOT.BIN.
     base_collection(images['KernelCache'], output)
     collection(output)
-    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product)
+    boot_kwargs = {'extra_boot_args': EXTERNAL_BOOT_ARGS} if external else {}
+    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product,
+                               **boot_kwargs)
     steps.add(stage)
     roots = json.loads((work / 'root-inventory.json').read_text())['records']
     record = macos_release.version_record(version, roots, logical, project.read_bytes(), product)
@@ -761,7 +767,7 @@ def assemble_external(device, layout, recipe, downloads, progress=None, *, out=N
             stats['scratch'] = state
             _, esp, files, record, steps = make_system(disk, logical, grown, logical, layout, recipe, downloads,
                                                        progress, out, stats, module=module, programs=programs,
-                                                       **sources)
+                                                       external=True, **sources)
         stage = steps.total // STAGES
         steps.add(stage)
         mkapfs = Path(programs) / 'mkapfs'
@@ -817,7 +823,7 @@ def update_bytes():
 
 
 def update(esp, layout, downloads, progress=None, *, out=None, model=None, product=None, prebuilt_source=None, sums=SUMS,
-           apple_mirror=None, module=MODULE, programs=PROGRAMS):
+           apple_mirror=None, module=MODULE, programs=PROGRAMS, external=False):
     """An update that keeps macOS: only the kernel collection member and the prebuilt archives are downloaded, into DOWNLOADS
     (memory); the trust cache is the installed system's scan (ESP's EFI/DARWIN/scan, with the installation's recipe) with the
     new project image's. The system disk is neither mounted nor read. ESP: the mounted ESP, read only. Returns {'files':
@@ -858,7 +864,9 @@ def update(esp, layout, downloads, progress=None, *, out=None, model=None, produ
         base_collection(archive, output)
         archive.unlink()
         collection(output)
-        payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product)
+        boot_kwargs = {'extra_boot_args': EXTERNAL_BOOT_ARGS} if external else {}
+        payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product,
+                                   **boot_kwargs)
         roots = json.loads((work / 'root-inventory.json').read_text())['records']
         record = macos_release.version_record(version, roots, installed['disk_bytes'], project.read_bytes(), product)
         files = boot_a(output, boot, out)

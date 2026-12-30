@@ -105,6 +105,30 @@ int main()
     p.o.notified(kOn, p.now); p.send(); p.o.reset(true); p.settle();
     assert(p.is({{64, 1250}, {17, 1}, {18, 1}}) && !p.o.requested());
 
+    // Sleep cut suppresses OTG_ENABLE (and keeps Off retryable); wake restore issues Current + On.
+    p.o.requestSleepCut(true);
+    assert(p.o.due(true, p.now) == OtgSource::Off);
+    p.send();
+    assert(p.o.sleepCut && !p.o.requested());
+    p.o.notified(kOn, p.now);
+    assert(!p.o.requested());
+    p.o.answered(-5, p.now += 2);
+    assert(p.o.due(true, p.now) == OtgSource::None);
+    p.now += Levers::retryMs;
+    p.settle();
+    assert(p.is({{24, 0}, {24, 0}}));
+    p.o.requestSleepCut(false);
+    assert(!p.o.sleepCut && p.o.wakeRestore && p.o.requested());
+    p.settle();
+    assert(p.is({{64, 1250}, {24, 1}}) && !p.o.wakeRestore);
+    p.o.reset(true);
+    p.settle();
+    p.log.clear();
+    p.o.requestSleepCut(false);
+    p.o.cancelWakeRestore();
+    p.settle();
+    assert(p.is({}));
+
     Port none; none.o.boostMa = 0;                // a board whose port is no source
     none.settle(); none.o.notified(kOn, none.now); none.settle();
     assert(none.is({}));

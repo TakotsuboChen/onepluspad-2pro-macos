@@ -1129,7 +1129,8 @@ class TabletInstaller(main.Installer):
         with self.esp() as root:
             return self.assembly()['update'](
                 esp=root, layout=self.args.layout, downloads=cache, progress=self.transferred,
-                out=self.work / 'out', model=self.model['name'], product=self.product_from(root), prebuilt_source=assets())['files']
+                out=self.work / 'out', model=self.model['name'], product=self.product_from(root), prebuilt_source=assets(),
+                external=self.external_macos is not None)['files']
 
     def assemble_beside(self, place):
         """This version's macOS assembled in PLACE, for the region the installation has, and the files that go with it."""

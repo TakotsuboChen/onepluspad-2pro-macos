@@ -32,7 +32,7 @@ struct OtgSource {
     unsigned logged = 0;
     bool changed = false;             // the log, since the owner last looked
 
-    bool requested() const { return command == PBM_NOTIFY_OTG_ENABLE || (wakeRestore && !sleepCut); }
+    bool requested() const { return !sleepCut && (command == PBM_NOTIFY_OTG_ENABLE || wakeRestore); }
     static uint32_t property(Step s) {
         return s == Current ? PbmPropOplusOtgCurrent : s == ApEnable ? PbmPropOplusOtgApEnable :
             s == Switch ? PbmPropOplusOtgSwitch : PbmPropOplusOtgVbus;
