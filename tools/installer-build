@@ -52,7 +52,7 @@ APPLETS = ('sh mount umount mkdir ln cat sed head tail tr awk sleep sync stty wa
            'sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod readlink ls ip udhcpc date chown du '
            'env grep cut wc kill ps pidof dmesg chmod touch mktemp unxz timeout hexdump find sort uniq df free seq').split()
 # Kernel modules this environment loads, built from the released kernel's source and configuration.
-MODULES = ('drivers/soc/qcom/socinfo.ko',)
+MODULES = ('drivers/soc/qcom/socinfo.ko', 'drivers/usb/storage/uas.ko')
 # Kconfig symbols that record a capability of the build host, not of the kernel, and may differ in the module tree:
 # CC_CAN_LINK (the cross compiler links a user program; only samples and user programs depend on it) and
 # OPENSSL_SUPPORTS_ML_DSA (the host's openssl makes ML-DSA keys; only module signing, which the kernel has off).

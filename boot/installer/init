@@ -7,6 +7,8 @@ export PATH=/bin:/usr/bin LC_ALL=C.UTF-8 HOME=/run
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# Load UAS so USB-C NVMe enclosures (built with CONFIG_USB_UAS=m) bind instead of being skipped by usb-storage.
+[ ! -f /lib/modules/uas.ko ] || insmod /lib/modules/uas.ko 2>/dev/null || :
 # The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
 mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
