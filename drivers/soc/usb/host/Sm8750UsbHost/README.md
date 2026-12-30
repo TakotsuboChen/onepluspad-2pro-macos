@@ -15,6 +15,7 @@ the end of the session the controller goes back to device mode. `sm8750-usbhost=
 | `XhciHost.h` | the host switch and back, the xHCI's halt and reset; every store through a Hal |
 | `NubInterrupt.h` | the nub's interrupt source as IOService's contract wants it |
 | `HostTrace.h` | the loan's last step in PMIC SDAM2, read back after a reset |
+| `UsbHostSleep.h` | host-mode s2idle U3/CSS/CRS sequence, `HostPmState` transitions, and GCC/GDSC clock gating |
 | `UsbHostHw.h` | register facts, each block with its source |
 
 **The port.** ErhaiPower alone drives UCSI and acknowledges the notifications; this driver reads its connector snapshot
@@ -26,8 +27,11 @@ notification, a lost link or an expired snapshot leaves it standing, as Linux ke
 (`ucsi.c`). A detach UCSI confirmed (the count on IOResources, `ErhaiUsbcPresence`) or a committed status whose partner is no UFP ends it.
 
 **A pass.** The switch, then the display, then the session, whose start and stop take seconds; a change of the port cuts the display's
-waits short. Before the system sleeps the display is down before the thread answers the power tree, and Sm8750Dwc3, its power parent,
-gates the PHY after that.
+waits short. Before the system sleeps the display is down, and when `addPowerChild(Sm8750XhciHost)` succeeded the active host
+session enters U3, runs `CMD_CSS`, and gates the USB30/PHY GCC clocks via `UsbSleep.h` (`PWRSTS_RET_ON`, no `SW_COLLAPSE`) before
+the thread answers the power tree; on wake it restores clocks, checks `STS_CNR`, runs `CMD_CRS`, and sets
+`sm8750-xhci-state-retained` on `Sm8750UsbHostNub`. When a controller loan is active, `Sm8750Dwc3` leaves clock gating to this
+driver.
 
 **The loan.** Sm8750Dwc3 releases the controller (the gadget halted, the repeater in host mode), the DWC3 is switched to host with
 QSCRATCH stores only while the glue clocks read on, and Apple's driver starts on the nub. Stream 0x40 keeps Sm8750Dwc3's identity map

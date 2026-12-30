@@ -31,6 +31,7 @@
 #include "Usbss.h"
 #include "UsbDomain.h"
 #include "UsbHandoff.h"           // Sm8750Dwc3's side of the hand-off
+#include "UsbHostSleep.h"
 #include "XhciHost.h"
 #include <Sm8750PowerContract.h>
 #include <Sm8750UsbcContract.h>   // ErhaiPower's connector status
@@ -45,6 +46,7 @@ int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
 int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
 // The same write for the panic flow: it gives up when the SPMI lock stays taken for 2 ms (a CPU the panic stopped holds it).
 int sm8750_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
+int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs);
 }
 
 namespace {
@@ -85,19 +87,52 @@ struct Page {
 constexpr unsigned kMaxPages = 32;
 Page gPages[kMaxPages];
 unsigned gPageCount;
+IOLock *gPageLock;
+volatile bool gPanicking;
 
 uintptr_t pageVa(uint64_t pa)
 {
   const uint64_t base = pa & ~0xfffull;
-  for (unsigned i = 0; i < gPageCount; ++i)
+  const unsigned seen = __atomic_load_n(&gPageCount, __ATOMIC_ACQUIRE);
+  for (unsigned i = 0; i < seen; ++i)
     if (gPages[i].pa == base) return gPages[i].va;
-  if (gPageCount == kMaxPages) return 0;
+  if (__atomic_load_n(&gPanicking, __ATOMIC_ACQUIRE) || !gPageLock) return 0;
+  IOLockLock(gPageLock);
+  const unsigned count = __atomic_load_n(&gPageCount, __ATOMIC_RELAXED);
+  for (unsigned i = 0; i < count; ++i) {
+    if (gPages[i].pa == base) {
+      const uintptr_t va = gPages[i].va;
+      IOLockUnlock(gPageLock);
+      return va;
+    }
+  }
+  if (count == kMaxPages) {
+    IOLockUnlock(gPageLock);
+    return 0;
+  }
   IODeviceMemory *m = IODeviceMemory::withRange(base, 0x1000);
   IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
   if (m) m->release();
-  if (!map) return 0;
-  gPages[gPageCount] = {base, map, uintptr_t(map->getVirtualAddress())};
-  return gPages[gPageCount++].va;
+  if (!map) {
+    IOLockUnlock(gPageLock);
+    return 0;
+  }
+  const uintptr_t va = uintptr_t(map->getVirtualAddress());
+  gPages[count] = {base, map, va};
+  __atomic_store_n(&gPageCount, count + 1, __ATOMIC_RELEASE);
+  IOLockUnlock(gPageLock);
+  return va;
+}
+
+bool gSleepPagesReady;
+
+bool preMapSleepPages()
+{
+  // Map all fixed GCC/TCSR pages read or written by UsbSleep.h before PostResume can run.
+  return pageVa(sm8750hw::kGcc + sm8750hw::kGccUsb30Gdsc) &&
+         pageVa(sm8750hw::kGcc + sm8750hw::kGccUsb3PhyGdsc) &&
+         pageVa(sm8750hw::kTcsrUsb2ClkRef) &&
+         pageVa(sm8750hw::kTcsrUsb3ClkRef);
 }
 
 uint32_t load(uint64_t pa)
@@ -140,6 +175,16 @@ struct KernelHal {
 };
 KernelHal gHal;
 ComboPhy<KernelHal> gPhy(gHal);
+struct HostPowerHal {
+  uint32_t gcc(uint32_t off) { return load(sm8750hw::kGcc + off); }
+  void gccWrite(uint32_t off, uint32_t v) { store(sm8750hw::kGcc + off, v); }
+  uint32_t tcsrUsb2() { return load(sm8750hw::kTcsrUsb2ClkRef); }
+  void tcsrUsb2Write(uint32_t v) { store(sm8750hw::kTcsrUsb2ClkRef, v); }
+  uint32_t tcsrUsb3() { return load(sm8750hw::kTcsrUsb3ClkRef); }
+  void tcsrUsb3Write(uint32_t v) { store(sm8750hw::kTcsrUsb3ClkRef, v); }
+  void udelay(unsigned us) { IODelay(us); }
+};
+HostPowerHal gPowerHal;
 
 bool KernelHal::voteRail(const char *name, uint32_t mv)
 {
@@ -444,7 +489,8 @@ unsigned usbDevices(uint32_t *vidPid)
 }
 
 // ---- the hand-off's trace across a reset (HostTrace.h): PMIC SDAM2, the next boot's report
-constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
+constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction",
+                     *kWakeAction = "IOPlatformWakeAction";
 struct TraceStore {
   bool panicking = false;   // set by the panic action: from then on a write never waits on the SPMI lock past 2 ms
   void operator()(unsigned off, uint8_t v) const
@@ -479,6 +525,15 @@ void traceBegin(int vbus)
   if (gTraceTick) traceArm();
 }
 void traceStep(trace::Step s) { gTrace.advance(s, nowMs()); }
+volatile uint8_t gLastHostStep = 0;
+static void traceLiveStep(uint8_t s)
+{
+  __atomic_store_n(&gLastHostStep, s, __ATOMIC_RELAXED);
+  const uint8_t keep = __atomic_load_n(&gTrace.step, __ATOMIC_ACQUIRE) & ~trace::kStepMask;
+  const uint8_t v = uint8_t((s & trace::kStepMask) | keep);
+  __atomic_store_n(&gTrace.step, v, __ATOMIC_RELEASE);
+  gTrace.write(0, v);
+}
 // The loan just ended: its steps with their times, why it ended and how it came back, in the registry, where a reader finds them after
 // the return (the log has lost the loan's first lines by then).
 void publishLoan(IOService *self, const char *end, const char *result)
@@ -577,6 +632,8 @@ bool appleUp()
   }
   // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
   gNub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
+  // Fail closed on wake unless hostSleepOn() proves U3 + CSS/CRS survived without power loss.
+  gNub->setProperty(kRetainedProp, kOSBooleanFalse);
   gNub->registerService();
   for (unsigned i = 0; i < 100 && !gAppleXhci; ++i) {
     IOSleep(100);
@@ -660,9 +717,9 @@ void appleDown(const Xhci &x)
 // --------------------------------------------------------------------------------------------------------------- the port
 struct Port {
   IOSimpleLock *lock;
-  PortPins pins;               // under the lock, as the next three
+  PortPins pins;               // under the lock, as the next two
   bool answer;                 // the firmware waits for the switches
-  bool asleep, sleepPending;   // sleepPending: the power tree waits for the thread's answer
+  HostPmState pm;              // serialized sleep/wake state machine under lock
   volatile bool stale;         // the port changed since the pass began
   sm8750irq::Waiter wake;
   void (*display)(void *context, const Sm8750PortDisplay *port);
@@ -756,13 +813,65 @@ bool sharedDomain()
 struct LiveHost {
   bool active = false;
   bool usb3 = false;   // on the combo PHY's USB 3 half as well
+  bool powerChildAdded = false;
+  bool vbusCutSuspended = false;
+  int savedOrientation = -1;
   SwitchResult sw;
   Xhci x;
+  HostSleepOffResult sleepOff;
   uint64_t start = 0;
   unsigned sessions = 0;
   bool returned = true;   // the last one's controller runs the gadget again
 };
 LiveHost gLive;
+IOService *gUsbHostSelf = nullptr;
+IOService *gDiskProxy = nullptr;
+bool (*gDiskProxyReady)(void) = nullptr;
+void (*gDiskProxyPrepare)(void) = nullptr;
+bool gVbusWakeFailed = false;
+volatile uint8_t gProxyStep = 0;
+using ProxyDiagFn = void (*)(uint32_t *state, uint32_t *inFlight, uint32_t *queued,
+                             uint32_t *pmAsleep, uint32_t *pmCalls, uint32_t *backend,
+                             int32_t *sleepSyncRc, uint32_t *pmLog,
+                             uint32_t *rebinds, const char **rejWhy, uint32_t *extra);
+ProxyDiagFn gProxyDiagFn = nullptr;
+uint32_t gSleepWdSec = 0;
+thread_call_t gSleepWdCall = nullptr;
+IONotifier *gSleepWdNotifier = nullptr;
+volatile uint8_t gLastDownOk = 0xff;
+volatile int32_t gLastVbusCutRc = 0x7fffffff;
+volatile uint8_t gWdPhase = 0;
+volatile int32_t gLastWakeVrc = 0x7fffffff;
+volatile uint8_t gLastWakeOk = 0xff;
+volatile uint8_t gLastCollapsed = 0xff;
+volatile uint8_t gLastUsb3 = 0xff;
+volatile uint8_t gLastUsb3Pre = 0xff;
+volatile int32_t gLastOri = -99;
+const char *volatile gLastLiveFail = "";
+const char *volatile gLastPhyFail = "";
+const char *volatile gLastSwWhy = "";
+volatile uint32_t gLastGctl = 0, gLastDctl = 0, gLastDsts = 0, gLastGsts = 0;
+volatile uint32_t gLastUsbCmd = 0, gLastUsbSts = 0, gLastPortSc1 = 0, gLastXhciPwr = 0xff;
+volatile uint64_t gSleepWdArmMs = 0;
+void armSleepWd()
+{
+  if (!gSleepWdSec || !gSleepWdCall) return;
+  __atomic_store_n(&gSleepWdArmMs, nowMs(), __ATOMIC_RELEASE);
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(gSleepWdSec * 1000u, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(gSleepWdCall, deadline);
+}
+void cancelSleepWd()
+{
+  if (gSleepWdCall) thread_call_cancel(gSleepWdCall);
+}
+
+bool vbusSleepMode()
+{
+  uint32_t v = 0;
+  return PE_parse_boot_argn("erhai-usb-vbus-sleep", &v, sizeof v) && v != 0;
+}
+
 
 // The core in the device role on the UTMI clock, and then nothing needs the USB 3 PHY.
 void liveBack(LiveHost &h)
@@ -777,14 +886,26 @@ void liveBack(LiveHost &h)
 const char *liveUp(LiveHost &h, int orientation)
 {
   h.sessions++;
+  if (orientation >= 0) h.savedOrientation = orientation;
   h.usb3 = orientation >= 0 && gPhy.on(kPhyUsb3, false, orientation == 1);
+  __atomic_store_n(&gLastUsb3Pre, h.usb3 ? 1u : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastPhyFail, (!h.usb3 && gPhy.failure) ? gPhy.failure : "", __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastSwWhy, "", __ATOMIC_RELEASE);
   note("host session %u: %s%s", h.sessions, h.usb3 ? orientation ? "USB 3, reverse" : "USB 3, normal" : "high speed: ",
        h.usb3 ? "" : orientation < 0 ? "no lanes for USB 3" : gPhy.failure);
   traceStep(trace::kSwitch);
   if (!hostSwitchLogged(h.sw, h.usb3)) {
+    __atomic_store_n(&gLastSwWhy, h.sw.why ? h.sw.why : "", __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastGctl, h.sw.found.gctl, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastDctl, h.sw.found.dctl, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastDsts, h.sw.now.gsts, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastGsts, h.sw.found.gsts, __ATOMIC_RELEASE);
     liveBack(h);
     return "the role switch";
   }
+  __atomic_store_n(&gLastGctl, h.sw.now.gctl, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastDctl, h.sw.now.dctl, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastGsts, h.sw.now.gsts, __ATOMIC_RELEASE);
   const char *failure = nullptr;
   h.x = readCaps(gHal);
   if (!h.x.sane) {
@@ -792,11 +913,19 @@ const char *liveUp(LiveHost &h, int orientation)
   } else {
     traceStep(trace::kApple);
     if (!appleUpTraced(h.x)) failure = "Apple's driver did not start";
-    const uint64_t op = opAt(h.x), readyEnd = nowMs() + 1000;
+    const uint64_t op = opAt(h.x), readyEnd = nowMs() + 5000;
     while (!failure && (gHal.rd(op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd) IOSleep(10);
+    const uint32_t endCmd = gHal.rd(op + kOpUsbCmd);
+    const uint32_t endSts = gHal.rd(op + kOpUsbSts);
+    const uint32_t endP1 = h.x.maxPorts >= 1 ? gHal.rd(portscAt(h.x, 1)) : 0;
+    const uint32_t endPwr = gAppleXhci ? uint32_t(gAppleXhci->getPowerState()) : 0xffu;
+    __atomic_store_n(&gLastUsbCmd, endCmd, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastUsbSts, endSts, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastPortSc1, endP1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastXhciPwr, endPwr, __ATOMIC_RELEASE);
     bool powered = true;
     for (unsigned i = 1; i <= h.x.maxPorts && !failure; ++i) powered &= !h.x.ppc || (gHal.rd(portscAt(h.x, i)) & kPortPp);
-    if (!failure && (gHal.rd(op + kOpUsbSts) & kUsbStsHalted)) failure = "the controller does not run";
+    if (!failure && (endSts & kUsbStsHalted)) failure = "the controller does not run";
     if (!failure && !powered) failure = "a root port has no power";
     appleLine(h.x, failure ? "not ready" : "ready");
     if (failure) appleDown(h.x);
@@ -816,6 +945,8 @@ void liveDown(LiveHost &h)
 {
   if (!h.active) return;
   h.active = false;
+  h.powerChildAdded = false;
+  if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
   traceStep(trace::kReturn);
   note("host session %u ends after %llu s", h.sessions, (unsigned long long)((nowMs() - h.start) / 1000));
   appleLine(h.x, "at the end");
@@ -854,7 +985,20 @@ Start hostStart(IOService *self, int vbus, int orientation)
     traceStep(trace::kReleased);
     failure = liveUp(gLive, orientation);
   }
-  if (!failure) return Start::host;
+  if (!failure) {
+    uint32_t keepXhciPm = 0;
+    PE_parse_boot_argn("erhai-usb-keep-xhci-pm", &keepXhciPm, sizeof keepXhciPm);
+    if (vbusSleepMode() && !keepXhciPm) {
+      // In VBUS-cut mode we tear down AppleUSBXHCI before cutting 5 V; making it a power child
+      // would risk PMWorkLoop deadlock during liveDown()->terminate().
+      gLive.powerChildAdded = false;
+    } else if (gAppleXhci) {
+      const IOReturn pm = self->addPowerChild(gAppleXhci);
+      gLive.powerChildAdded = pm == kIOReturnSuccess;
+      if (!gLive.powerChildAdded) note("power: addPowerChild(Sm8750XhciHost) failed (%#x); wake will cold-reset", pm);
+    }
+    return Start::host;
+  }
   const char *role = giveBack() ? "device" : "no role";
   note("host session %u FAILED: %s; %s", gLive.sessions, failure, role);
   publishLoan(self, "failed", role);
@@ -902,6 +1046,77 @@ void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortP
   self->setProperty("sm8750-usbhost-port", line);
 }
 
+// Shared resume path for IOPlatformWakeAction (PostResume, before WillPowerOn/kOn) and portThread fallback.
+void hostResumeAfterVbusCut(IOService *self)
+{
+  __atomic_store_n(&gWdPhase, 2u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastWakeVrc, 0x7fffffff, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastWakeOk, 0xff, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastCollapsed, 0xff, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastUsb3, 0xff, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastOri, int32_t(gLive.savedOrientation), __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastLiveFail, "", __ATOMIC_RELEASE);
+  armSleepWd();
+  traceLiveStep(61);
+  int vrc = -60;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    vrc = erhai_power_sleep_vbus(false, 3000);
+    if (vrc == 0) break;
+    note("vbus-sleep wake: VBUS restore attempt %d returned %d", attempt + 1, vrc);
+    if (vrc == -5) break;
+    IOSleep(150);
+  }
+  __atomic_store_n(&gLastWakeVrc, int32_t(vrc), __ATOMIC_RELEASE);
+  if (vrc == 0) traceLiveStep(62);
+  else if (vrc == -19) traceStep(trace::kVbusWakeEnodev);
+  else if (vrc == -60) traceStep(trace::kVbusWakeTimeout);
+  else traceStep(trace::kVbusWakeIo);
+  traceLiveStep(21);
+  const sm8750usb::SleepWakeResult wake = sm8750usb::sleepPowerUp(gPowerHal);
+  __atomic_store_n(&gLastWakeOk, wake.ok() ? 1u : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastCollapsed, wake.usb30WasCollapsed ? 1u : 0u, __ATOMIC_RELEASE);
+  if (!wake.ok()) traceLiveStep(22);
+  // Release IOPMrootDomain BEFORE starting Sm8750XhciHost so the new controller is allowed to
+  // enter power state 3 and assert USBCMD.RS=1 immediately instead of staying halted during wake.
+  gLive.vbusCutSuspended = false;
+  IOSimpleLockLock(gPort.lock);
+  const bool ack = gPort.pm.finishResume(wake.ok());
+  IOSimpleLockUnlock(gPort.lock);
+  if (ack) self->acknowledgeSetPowerState();
+  const char *failure = nullptr;
+  if (vrc == 0 && wake.ok()) {
+    traceLiveStep(23);
+    failure = liveUp(gLive, gLive.savedOrientation);
+    __atomic_store_n(&gLastUsb3, gLive.usb3 ? 1u : 0u, __ATOMIC_RELEASE);
+    traceLiveStep(failure ? 24 : 25);
+  } else {
+    failure = vrc != 0 ? "VBUS restore failed" : "GCC/GDSC restore failed";
+  }
+  __atomic_store_n(&gLastLiveFail, failure ? failure : "", __ATOMIC_RELEASE);
+  gVbusWakeFailed = failure != nullptr;
+  note("vbus-sleep wake: vbusRc %d clocks %u collapsed %u%s%s",
+       vrc, wake.ok(), wake.usb30WasCollapsed, failure ? ": " : ": re-enumerating", failure ? failure : "");
+  traceLiveStep(26);
+}
+
+void hostResumeAfterSleep(IOService *self, bool preResume)
+{
+  if (gLive.vbusCutSuspended) {
+    hostResumeAfterVbusCut(self);
+    return;
+  }
+  const HostSleepOnResult on = hostSleepOn(gHal, gLive.x, gPowerHal, gLive.sleepOff);
+  const bool retain = on.retained && gLive.powerChildAdded;
+  if (gNub) gNub->setProperty(kRetainedProp, retain ? kOSBooleanTrue : kOSBooleanFalse);
+  note("host sleep wake (%s): clocks %u collapsed %u restored %u retained %u USBSTS %08x%s%s",
+       preResume ? "PostResume" : "kOn", on.clocksOn, on.usb30WasCollapsed, on.restored, retain,
+       on.usbsts, on.why[0] ? ": " : "", on.why);
+  IOSimpleLockLock(gPort.lock);
+  const bool ack = preResume ? gPort.pm.finishPreResume(on.clocksOn) : gPort.pm.finishResume(on.clocksOn);
+  IOSimpleLockUnlock(gPort.lock);
+  if (ack) self->acknowledgeSetPowerState();
+}
+
 // Runs for the rest of the boot. A pass takes the facts, then sets the switch, then the display, then the USB session, whose start and
 // stop take seconds: a display never waits for one that has not begun.
 void portThread(IOService *self)
@@ -915,24 +1130,110 @@ void portThread(IOService *self)
     const uint32_t seen = gPort.wake.now();
     __atomic_store_n(&gPort.stale, false, __ATOMIC_RELEASE);
     IOSimpleLockLock(gPort.lock);
-    const bool asleep = gPort.asleep, sleeping = gPort.sleepPending;
-    gPort.sleepPending = false;
+    const HostPmState::Action pmAction = gPort.pm.nextAction();
+    const bool asleep = gPort.pm.asleep;
+    const bool pmFailed = gPort.pm.failed;
     IOSimpleLockUnlock(gPort.lock);
 
+    if (pmAction == HostPmState::Action::resume) {
+      hostResumeAfterSleep(self, false);
+      continue;
+    }
+
     const PortPins pins = portSwitch();
-    const Sm8750PortDisplay shown = pins.display(!asleep);
+    const Sm8750PortDisplay shown = pins.display(!asleep && !pmFailed);
+    IOSimpleLockLock(gPort.lock);
+    const bool mmioOk = gPort.pm.mmioAllowed();
+    IOSimpleLockUnlock(gPort.lock);
     // A display on lanes a USB 3 session has, or on the other side of the plug: the session ends first, and begins again without them.
-    if (gLive.usb3 && shown.awake && shown.lanes && !gPhy.fits(shown.lanes == 4, shown.orientation == 1)) {
+    if (mmioOk && gLive.usb3 && shown.awake && shown.lanes && !gPhy.fits(shown.lanes == 4, shown.orientation == 1)) {
       session.done(PortSession::Step::stop, hostStop(self, "the display's lanes"));
       session.later(nowMs());
     }
-    if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
-    if (sleeping) {
+    if (!pmFailed) {
+      if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
+    }
+    if (pmAction == HostPmState::Action::suspend) {
+      traceLiveStep(51);
+      const bool vbusMode = gLive.active && vbusSleepMode() && gDiskProxyReady != nullptr;
+      if (vbusMode) {
+        bool hostSuspended = false;
+        if (!gDiskProxyReady() && gDiskProxyPrepare) {
+          gDiskProxyPrepare();
+          const uint64_t waitEnd = nowMs() + 10000;
+          while (!gDiskProxyReady() && nowMs() < waitEnd) IOSleep(10);
+        }
+        if (!gDiskProxyReady()) {
+          traceLiveStep(52);
+          note("vbus-sleep off: disk proxy not synced; cancelling sleep without cutting VBUS");
+          sm8750power::cancelSystemSleep("Sm8750UsbHost", "USB disk proxy not synced");
+        } else if (!gSleepPagesReady) {
+          traceLiveStep(52);
+          note("vbus-sleep off: sleep MMIO pages unavailable; cancelling sleep without cutting VBUS");
+          sm8750power::cancelSystemSleep("Sm8750UsbHost", "USB sleep MMIO pages unavailable");
+        } else {
+          const int curOri = usb3Orientation(pins);
+          if (curOri >= 0) gLive.savedOrientation = curOri;
+          gLive.vbusCutSuspended = true;
+          // Tear down xHCI + PHY cleanly while keeping the DWC3 loan held across sleep so
+          // Sm8750Dwc3 skips gadget takeover and wakes straight back to host mode.
+          traceLiveStep(53);
+          liveDown(gLive);
+          traceLiveStep(54);
+          traceLiveStep(55);
+          const sm8750usb::SleepPowerResult down = sm8750usb::sleepPowerDown(gPowerHal);
+          uint32_t skipVbusCut = 0;
+          PE_parse_boot_argn("erhai-usb-skip-vbus-cut", &skipVbusCut, sizeof skipVbusCut);
+          traceLiveStep(56);
+          __atomic_store_n(&gLastDownOk, down.ok() ? 1u : 0u, __ATOMIC_RELEASE);
+          const int vrc = skipVbusCut ? 0 : erhai_power_sleep_vbus(true, 2000);
+          __atomic_store_n(&gLastVbusCutRc, int32_t(vrc), __ATOMIC_RELEASE);
+          if (vrc != 0) traceLiveStep(58);
+          else if (!down.ok()) traceLiveStep(59);
+          else traceLiveStep(57);
+          // liveDown() already tore down xHCI regardless of down.ok() or vrc;
+          // wake MUST always run hostResumeAfterVbusCut() to restore VBUS, clocks, and host mode.
+          hostSuspended = true;
+          note("vbus-sleep off: clocksGated %u (%u) vbusCutRc %d skipCut %u ori %d",
+               down.ok(), down.branchesGated, vrc, skipVbusCut, gLive.savedOrientation);
+        }
+        session.barred = false;
+        IOSimpleLockLock(gPort.lock);
+        const bool ack = gPort.pm.finishSuspend(hostSuspended);
+        IOSimpleLockUnlock(gPort.lock);
+        traceLiveStep(60);
+        if (ack) self->acknowledgeSetPowerState();
+        continue;
+      }
+      const bool suspendHost = gLive.active && gLive.powerChildAdded && gSleepPagesReady;
+      bool hostSuspended = false;
+      if (suspendHost) {
+        if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
+        gLive.sleepOff = hostSleepOff(gHal, gLive.x, gPowerHal);
+        hostSuspended = gLive.sleepOff.clocksGated || gLive.sleepOff.saved;
+        note("host sleep off: u3 %u (%u ports) halted %u saved %u clocksGated %u USBSTS %08x%s%s",
+             gLive.sleepOff.u3Ok, gLive.sleepOff.portsChecked, gLive.sleepOff.halted, gLive.sleepOff.saved,
+             gLive.sleepOff.clocksGated, gLive.sleepOff.usbsts, gLive.sleepOff.why[0] ? ": " : "", gLive.sleepOff.why);
+      } else if (gLive.active) {
+        if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
+        note("host sleep off: skipped (%s); wake will cold-reset",
+             !gSleepPagesReady ? "sleep MMIO pages unavailable" : "addPowerChild failed");
+      }
       session.barred = false;   // a start that failed on the way to sleep says nothing about the connection
-      self->acknowledgeSetPowerState();
+      IOSimpleLockLock(gPort.lock);
+      const bool ack = gPort.pm.finishSuspend(hostSuspended);
+      IOSimpleLockUnlock(gPort.lock);
+      if (ack) self->acknowledgeSetPowerState();
+      continue;
+    }
+    if (pmAction == HostPmState::Action::ackOnly) {
+      IOSimpleLockLock(gPort.lock);
+      const bool ack = gPort.pm.consumeAck();
+      IOSimpleLockUnlock(gPort.lock);
+      if (ack) self->acknowledgeSetPowerState();
     }
 
-    if (!asleep && !sm8750_port_stale()) {
+    if (mmioOk && !sm8750_port_stale() && !(gDiskProxy && !gLive.active && !gVbusWakeFailed && session.hosting)) {
       const uint64_t now = nowMs();
       Sm8750UsbcObservation observed = {};
       sm8750_usbc_observation(&observed);
@@ -953,12 +1254,15 @@ void portThread(IOService *self)
       portLine(self, status, pins, session.hosting);
     }
 
-    // The start of an attached device, sampled for the trace.
-    while (gLive.active && gPort.wake.now() == seen && nowMs() < gTraceFastUntil && (gTrace.step & trace::kStepMask) < trace::kDevice) {
+    // The start of an attached device, sampled for the trace only while clocks are guaranteed on.
+    while (mmioOk && gLive.active && gPort.wake.now() == seen && nowMs() < gTraceFastUntil && (gTrace.step & trace::kStepMask) < trace::kDevice) {
       traceSample(gLive.x);
       gPort.wake.wait(seen, 20);
     }
-    portWait(seen, asleep ? 0 : session.deadline());
+    IOSimpleLockLock(gPort.lock);
+    const bool waitAsleep = gPort.pm.asleep || gPort.pm.failed;
+    IOSimpleLockUnlock(gPort.lock);
+    portWait(seen, waitAsleep ? 0 : session.deadline());
   }
 }
 
@@ -987,6 +1291,42 @@ void sm8750_port_display(void (*pass)(void *context, const Sm8750PortDisplay *po
   portKick(false);
 }
 void sm8750_port_kick() { portKick(false); }
+extern "C" void sm8750_usbhost_set_proxy_step(uint8_t step)
+{
+  __atomic_store_n(&gProxyStep, step, __ATOMIC_RELEASE);
+  const uint8_t hs = __atomic_load_n(&gLastHostStep, __ATOMIC_ACQUIRE);
+  if (step >= 1 && step <= 9 && !((hs >= 21 && hs <= 34) || (hs >= 50 && hs <= 62)))
+    traceLiveStep(uint8_t(40 + step));
+}
+extern "C" void sm8750_usbhost_set_wake_step(uint8_t step)
+{
+  if (step >= 21 && step <= 39) traceLiveStep(step);
+}
+extern "C" void sm8750_usbhost_wake_done(void)
+{
+  __atomic_store_n(&gWdPhase, 0u, __ATOMIC_RELEASE);
+  cancelSleepWd();
+}
+extern "C" void sm8750_usbhost_reset_live_step(void)
+{
+  __atomic_store_n(&gProxyStep, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastDownOk, 0xff, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastVbusCutRc, 0x7fffffff, __ATOMIC_RELEASE);
+  traceLiveStep(trace::kDevice);
+}
+extern "C" void sm8750_usbhost_set_proxy_diag_fn(ProxyDiagFn fn)
+{
+  __atomic_store_n(&gProxyDiagFn, fn, __ATOMIC_RELEASE);
+}
+extern "C" IOService *sm8750_usbhost_register_disk_proxy(IOService *proxy, bool (*readyForVbusCut)(void),
+                                                         void (*prepareForVbusCut)(void), bool attachPowerChild)
+{
+  gDiskProxy = proxy;
+  gDiskProxyReady = readyForVbusCut;
+  gDiskProxyPrepare = prepareForVbusCut;
+  if (attachPowerChild && gUsbHostSelf && proxy) (void)gUsbHostSelf->addPowerChild(proxy);
+  return gUsbHostSelf;
+}
 bool sm8750_port_stale() { return __atomic_load_n(&gPort.stale, __ATOMIC_ACQUIRE); }
 bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
 {
@@ -1005,12 +1345,39 @@ IOReturn Sm8750UsbHost::callPlatformFunction(const OSSymbol *functionName, bool 
                                             void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo(kPanicAction)) {
+    __atomic_store_n(&gPanicking, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gTrace.write.panicking, true, __ATOMIC_RELEASE);
-    gTrace.mark(trace::kPanicked);
+    const uint8_t ps = __atomic_load_n(&gProxyStep, __ATOMIC_ACQUIRE);
+    if (ps >= 1 && ps <= 9) {
+      const uint8_t v = uint8_t((40 + ps) | trace::kPanicked);
+      __atomic_store_n(&gTrace.step, v, __ATOMIC_RELEASE);
+      gTrace.write(0, v);
+    } else {
+      gTrace.mark(trace::kPanicked);
+    }
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo(kHaltRestartAction)) {
     gTrace.mark(trace::kHalted);
+    return kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo(kWakeAction)) {
+    if (gLive.vbusCutSuspended) {
+      // Re-arm watchdog for the VBUS-cut wake + rebind phase; cancelled once proxy finishes replay.
+      __atomic_store_n(&gWdPhase, 2u, __ATOMIC_RELEASE);
+      armSleepWd();
+      if (gPort.lock) portKick(false);
+      return kIOReturnSuccess;
+    }
+    cancelSleepWd();
+    if (!gPort.lock) return kIOReturnSuccess;
+    IOSimpleLockLock(gPort.lock);
+    const bool run = gPort.pm.beginPreResume();
+    IOSimpleLockUnlock(gPort.lock);
+    if (run) {
+      hostResumeAfterSleep(this, true);
+      portKick(false);
+    }
     return kIOReturnSuccess;
   }
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -1026,20 +1393,92 @@ IOService *Sm8750UsbHost::probe(IOService *provider, SInt32 *score)
 bool Sm8750UsbHost::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  IOLock *pageLock = IOLockAlloc();
+  if (!pageLock) return false;
+  gPageLock = pageLock;
   IOSimpleLock *lock = IOSimpleLockAlloc();
-  if (!lock) return false;
+  if (!lock) {
+    IOLockFree(pageLock);
+    gPageLock = nullptr;
+    return false;
+  }
   gPort.lock = lock;
+  gUsbHostSelf = this;
+  gSleepPagesReady = preMapSleepPages();
+  if (!gSleepPagesReady) note("power: failed to pre-map GCC/TCSR sleep pages; s2idle host retain disabled");
   setProperty(kPanicAction, 1000, 32);
   setProperty(kHaltRestartAction, 1000, 32);
+  setProperty(kWakeAction, kWakeActionPriority, 32);
   thread_t t = nullptr;
-  if (kernel_thread_start(&Sm8750UsbHost::thread, this, &t) != KERN_SUCCESS) return false;
+  if (kernel_thread_start(&Sm8750UsbHost::thread, this, &t) != KERN_SUCCESS) {
+    IOSimpleLockFree(lock);
+    gPort.lock = nullptr;
+    IOLockFree(pageLock);
+    gPageLock = nullptr;
+    return false;
+  }
   thread_deallocate(t);
   sm8750power::join(this);
+  uint32_t wdSec = 0;
+  if (PE_parse_boot_argn("erhai-usb-sleep-wd", &wdSec, sizeof wdSec) && wdSec >= 5 && wdSec <= 120) {
+    gSleepWdSec = wdSec;
+    gSleepWdCall = thread_call_allocate(
+        [](thread_call_param_t, thread_call_param_t) {
+          __atomic_store_n(&gPanicking, true, __ATOMIC_RELEASE);
+          __atomic_store_n(&gTrace.write.panicking, true, __ATOMIC_RELEASE);
+          const uint8_t ps = __atomic_load_n(&gProxyStep, __ATOMIC_ACQUIRE);
+          const uint8_t hs = __atomic_load_n(&gLastHostStep, __ATOMIC_ACQUIRE);
+          if (hs >= 21 && hs <= 62) gTrace.write(0, uint8_t(hs | trace::kPanicked));
+          else if (ps >= 1 && ps <= 9) gTrace.write(0, uint8_t((40 + ps) | trace::kPanicked));
+          else gTrace.mark(trace::kPanicked);
+          uint32_t pSt = 0xfe, pInf = 0, pQ = 0, pAsl = 0, pPm = 0, pBack = 0, pLog = 0, pReb = 0, pExtra = 0;
+          int32_t sRc = 0x7ffffffe;
+          const char *rej = "";
+          if (ProxyDiagFn fn = __atomic_load_n(&gProxyDiagFn, __ATOMIC_ACQUIRE))
+            fn(&pSt, &pInf, &pQ, &pAsl, &pPm, &pBack, &sRc, &pLog, &pReb, &rej, &pExtra);
+          const uint8_t ph = __atomic_load_n(&gWdPhase, __ATOMIC_ACQUIRE);
+          const char *lf = __atomic_load_n(&gLastLiveFail, __ATOMIC_ACQUIRE);
+          if (ph == 2u) {
+            const char *pf = __atomic_load_n(&gLastPhyFail, __ATOMIC_ACQUIRE);
+            const char *sw = __atomic_load_n(&gLastSwWhy, __ATOMIC_ACQUIRE);
+            panic("wd2 s=%u p=%u u3=%u/%u r=%u/%u/%#x x=%u/%x/%x/%x lf='%s' rej='%s' pf='%s' sw='%s'",
+                  hs, ps, __atomic_load_n(&gLastUsb3Pre, __ATOMIC_ACQUIRE),
+                  __atomic_load_n(&gLastUsb3, __ATOMIC_ACQUIRE),
+                  pSt, pReb, pLog,
+                  __atomic_load_n(&gLastXhciPwr, __ATOMIC_ACQUIRE),
+                  __atomic_load_n(&gLastUsbCmd, __ATOMIC_ACQUIRE),
+                  __atomic_load_n(&gLastUsbSts, __ATOMIC_ACQUIRE),
+                  __atomic_load_n(&gLastPortSc1, __ATOMIC_ACQUIRE),
+                  lf ? lf : "", rej ? rej : "", pf ? pf : "", sw ? sw : "");
+          }
+          panic("wd1 s=%u p=%u h=%u/%u/%u/%u v=%d/%u pSt=%u/%u/%u/%u/%u/%u sRc=%#x log=%#x e=%#x",
+                hs, ps, gPort.pm.asleep ? 1u : 0u, gPort.pm.suspending ? 1u : 0u,
+                gPort.pm.suspended ? 1u : 0u, gPort.pm.ackPending ? 1u : 0u,
+                __atomic_load_n(&gLastVbusCutRc, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&gLastDownOk, __ATOMIC_ACQUIRE),
+                pSt, pInf, pQ, pAsl, pPm, pReb, sRc, pLog, pExtra);
+        },
+        nullptr);
+    gSleepWdNotifier = registerSleepWakeInterest(
+        [](void *, void *, UInt32 type, IOService *, void *, vm_size_t) -> IOReturn {
+          if (type == kIOMessageSystemWillSleep) {
+            __atomic_store_n(&gWdPhase, 1u, __ATOMIC_RELEASE);
+            armSleepWd();
+          } else if (type == kIOMessageSystemWillNotSleep ||
+                     ((type == kIOMessageSystemWillPowerOn || type == kIOMessageSystemHasPoweredOn) &&
+                      __atomic_load_n(&gWdPhase, __ATOMIC_ACQUIRE) != 2u)) {
+            cancelSleepWd();
+          }
+          return kIOReturnSuccess;
+        },
+        this);
+    note("vbus-sleep watchdog armed: %us (notifier=%d)", gSleepWdSec, gSleepWdNotifier != nullptr);
+  }
   if (OSDictionary *usb = serviceMatching("Sm8750Dwc3")) {
     addMatchingNotification(gIOPublishNotification, usb, usbPublished, this);
     usb->release();
   }
-  registerService();   // installs the two actions
+  registerService();   // installs the panic, halt/restart, and wake actions
   return true;
 }
 
@@ -1050,18 +1489,25 @@ bool Sm8750UsbHost::usbPublished(void *self, void *, IOService *usb, IONotifier 
   return true;
 }
 
-// The display lets go of the port's PHY before the system sleeps. The thread may be in a session's start or stop.
+// The display lets go of the port's PHY before the system sleeps; an active host session suspends in U3 via CSS/CRS.
 IOReturn Sm8750UsbHost::setPowerState(unsigned long state, IOService *)
 {
   constexpr IOReturn kWorstUs = 30000000;
   const bool asleep = state == sm8750power::kOff;
+  if (asleep) {
+    traceLiveStep(50);
+    __atomic_store_n(&gWdPhase, 1u, __ATOMIC_RELEASE);
+    armSleepWd();
+  } else if (__atomic_load_n(&gWdPhase, __ATOMIC_ACQUIRE) != 2u) {
+    cancelSleepWd();
+  }
+  bool wait = false;
   IOSimpleLockLock(gPort.lock);
-  const bool changed = asleep != gPort.asleep;
-  gPort.asleep = asleep;
-  if (changed) gPort.sleepPending = asleep;
+  const bool changed = asleep != gPort.pm.asleep;
+  if (changed) wait = asleep ? gPort.pm.requestOff() : gPort.pm.requestOn();
   IOSimpleLockUnlock(gPort.lock);
   if (changed) portKick(true);
-  return changed && asleep ? kWorstUs : sm8750power::kAckNow;
+  return wait ? kWorstUs : sm8750power::kAckNow;
 }
 
 void Sm8750UsbHost::thread(void *self, wait_result_t)
