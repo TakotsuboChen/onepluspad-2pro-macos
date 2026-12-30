@@ -167,6 +167,39 @@ struct HostPmState {
   bool mmioAllowed() const { return !asleep && !suspending && !suspended && !resuming && !preResuming && !failed; }
 };
 
+// Post-VBUS-cut wake retry bounds: absorb transient AppleUSBXHCI power-state-0 races during
+// IOPMrootDomain wake without extending or masking genuine deadlocks behind the 25 s watchdog.
+constexpr uint32_t kVbusWakeMaxTries = 3u;
+constexpr uint32_t kVbusWakeReadyWaitMs = 4000u;
+constexpr uint32_t kVbusWakePowerKickMs = 300u;
+constexpr uint32_t kVbusWakePmSettleMs = 150u;
+constexpr uint32_t kVbusWakeRetryBudgetMs = 18000u;
+constexpr uint32_t kVbusWakeMinTryMs = 4500u;
+
+inline bool vbusWakeRetryable(const char *failure)
+{
+  if (!failure || !failure[0]) return false;
+  auto eq = [](const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+  };
+  return eq(failure, "the controller does not run") ||
+         eq(failure, "Apple's driver did not start") ||
+         eq(failure, "a root port has no power") ||
+         eq(failure, "previous xHCI still stopping") ||
+         eq(failure, "the role switch");
+}
+
+inline bool vbusWakeCanRetry(uint32_t triesDone, uint64_t nowMs, uint64_t deadlineMs, const char *failure)
+{
+  return triesDone < kVbusWakeMaxTries && vbusWakeRetryable(failure) && nowMs + kVbusWakeMinTryMs <= deadlineMs;
+}
+
+inline uint32_t vbusWakeBackoffMs(uint32_t triesDone)
+{
+  return triesDone <= 1u ? 500u : 1000u;
+}
+
 struct HostSleepOffResult {
   bool u3Ok = false;
   bool halted = false;
