@@ -2248,7 +2248,7 @@ class SelfUpdate(unittest.TestCase):
 
     def test_the_newest_published_release_with_both_files_is_the_latest(self):
         def release(tag, *assets, draft=False):
-            return dict(tag_name=tag, draft=draft, prerelease=True,
+            return dict(tag_name=tag, draft=draft, prerelease=False,
                         assets=[dict(name=name, browser_download_url=f'https://x/{tag}/{name}') for name in assets])
         both = ('PREBUILT-SHA256SUMS', 'installer.img')
         releases = [release('v0.18.0', *both, draft=True), release('v0.17.11', both[0]), release('v0.17.9', *both),
