@@ -232,6 +232,50 @@ inline bool vbusWakeShouldHoldForPm(uint8_t pmStage, uint32_t xhciPwr, uint64_t 
   return pmStage == 1u && xhciPwr == 0u && nowMs < holdEndMs;
 }
 
+// Default to keeping Sm8750XhciHost attached under Sm8750UsbHost across VBUS-cut s2idle so
+// IOPMrootDomain wakes xHCI inside trace point 0x27 (before notifying powerd/WindowServer in 0x28).
+// Set erhai-usb-keep-xhci-pm=0 to restore the legacy liveDown() teardown path.
+inline bool keepXhciOnVbusSleep(bool bootArgPresent, uint32_t bootArgValue)
+{
+  return !bootArgPresent || bootArgValue != 0u;
+}
+
+struct XhciHaltResult {
+  bool halted = false;
+  uint32_t usbcmd = 0;
+  uint32_t usbsts = 0;
+  const char *why = "";
+};
+
+// Stop xHC and mask interrupts before cutting VBUS while keeping Sm8750XhciHost alive as a power child.
+template <class Hal>
+XhciHaltResult haltXhciForVbusCut(Hal &h, const Xhci &x)
+{
+  XhciHaltResult r;
+  if (!x.sane) {
+    r.why = "xHCI caps invalid";
+    return r;
+  }
+  const uint64_t op = opAt(x);
+  const uint32_t stopMask = kUsbCmdRun | kUsbCmdInte | kUsbCmdHseie | kUsbCmdCss | kUsbCmdCrs;
+  const uint32_t cmd = h.rd(op + kOpUsbCmd);
+  if (cmd == 0xffffffffu) {
+    r.usbcmd = cmd;
+    r.why = "USBCMD read failed";
+    return r;
+  }
+  r.usbcmd = cmd & ~stopMask;
+  if (cmd != r.usbcmd) h.wr(op + kOpUsbCmd, r.usbcmd);
+  if (!waitBits(h, op + kOpUsbSts, kUsbStsHalted, kUsbStsHalted, kHaltTimeoutUs, kShortPollUs, nullptr, true)) {
+    r.usbsts = h.rd(op + kOpUsbSts);
+    r.why = r.usbsts == 0xffffffffu ? "USBSTS read failed" : "xHC did not halt before VBUS cut";
+    return r;
+  }
+  r.usbsts = h.rd(op + kOpUsbSts);
+  r.halted = true;
+  return r;
+}
+
 struct HostSleepOffResult {
   bool u3Ok = false;
   bool halted = false;

@@ -817,6 +817,7 @@ struct LiveHost {
   bool usb3 = false;   // on the combo PHY's USB 3 half as well
   bool powerChildAdded = false;
   bool vbusCutSuspended = false;
+  bool keepXhciSuspended = false;
   int savedOrientation = -1;
   SwitchResult sw;
   Xhci x;
@@ -877,6 +878,13 @@ bool vbusSleepMode()
 {
   uint32_t v = 0;
   return PE_parse_boot_argn("erhai-usb-vbus-sleep", &v, sizeof v) && v != 0;
+}
+
+bool keepXhciPmMode()
+{
+  uint32_t v = 1;
+  const bool present = PE_parse_boot_argn("erhai-usb-keep-xhci-pm", &v, sizeof v);
+  return keepXhciOnVbusSleep(present, v);
 }
 
 // Snapshot direct IOPMrootDomain power children still below MaxPowerState (public IOKit only).
@@ -1064,6 +1072,8 @@ void liveDown(LiveHost &h)
   if (!h.active) return;
   h.active = false;
   h.powerChildAdded = false;
+  h.vbusCutSuspended = false;
+  h.keepXhciSuspended = false;
   if (gNub) gNub->setProperty(kRetainedProp, kOSBooleanFalse);
   traceStep(trace::kReturn);
   note("host session %u ends after %llu s", h.sessions, (unsigned long long)((nowMs() - h.start) / 1000));
@@ -1104,16 +1114,15 @@ Start hostStart(IOService *self, int vbus, int orientation)
     failure = liveUp(gLive, orientation);
   }
   if (!failure) {
-    uint32_t keepXhciPm = 0;
-    PE_parse_boot_argn("erhai-usb-keep-xhci-pm", &keepXhciPm, sizeof keepXhciPm);
+    const bool keepXhciPm = keepXhciPmMode();
     if (vbusSleepMode() && !keepXhciPm) {
-      // In VBUS-cut mode we tear down AppleUSBXHCI before cutting 5 V; making it a power child
-      // would risk PMWorkLoop deadlock during liveDown()->terminate().
+      // Legacy opt-out (erhai-usb-keep-xhci-pm=0): liveDown() tears down AppleUSBXHCI before cutting 5 V.
       gLive.powerChildAdded = false;
     } else if (gAppleXhci) {
       const IOReturn pm = self->addPowerChild(gAppleXhci);
       gLive.powerChildAdded = pm == kIOReturnSuccess;
-      if (!gLive.powerChildAdded) note("power: addPowerChild(Sm8750XhciHost) failed (%#x); wake will cold-reset", pm);
+      if (gLive.powerChildAdded) note("power: addPowerChild(Sm8750XhciHost) ok (keep-xhci=%u)", keepXhciPm ? 1u : 0u);
+      else note("power: addPowerChild(Sm8750XhciHost) failed (%#x); wake will cold-reset", pm);
     }
     return Start::host;
   }
@@ -1201,8 +1210,77 @@ void hostResumeAfterVbusCut(IOService *self)
   __atomic_store_n(&gLastWakeOk, wake.ok() ? 1u : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&gLastCollapsed, wake.usb30WasCollapsed ? 1u : 0u, __ATOMIC_RELEASE);
   if (!wake.ok()) traceLiveStep(22);
+  if (gLive.keepXhciSuspended && gAppleXhci && gNub) {
+    // Keep Sm8750XhciHost alive as our power child: restore VBUS, clocks, PHY, and DWC3 host mode
+    // BEFORE acknowledging setPowerState(kOn), so IOPMrootDomain resets and starts xHCI inside
+    // trace point 0x27 instead of waiting behind powerd/WindowServer in 0x28.
+    gNub->setProperty(kRetainedProp, kOSBooleanFalse);
+    bool phyOk = false, swOk = false;
+    const char *failure = nullptr;
+    uint32_t tries = 0;
+    if (vrc == 0 && wake.ok()) {
+      traceLiveStep(23);
+      phyOk = gLive.savedOrientation >= 0 && gPhy.on(kPhyUsb3, false, gLive.savedOrientation == 1);
+      gLive.usb3 = phyOk;
+      __atomic_store_n(&gLastUsb3Pre, phyOk ? 1u : 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gLastUsb3, phyOk ? 1u : 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gLastPhyFail, (!phyOk && gPhy.failure) ? gPhy.failure : "", __ATOMIC_RELEASE);
+      __atomic_store_n(&gLastSwWhy, "", __ATOMIC_RELEASE);
+      if (!phyOk) {
+        note("vbus-sleep wake (keep-xhci): high speed fallback (%s)",
+             gLive.savedOrientation < 0 ? "no lanes for USB 3" : (gPhy.failure ? gPhy.failure : "phy failed"));
+      }
+      for (uint32_t attempt = 0; attempt < 2u; ++attempt) {
+        tries = attempt + 1u;
+        __atomic_store_n(&gLastWakeTries, uint8_t(tries), __ATOMIC_RELEASE);
+        SwitchResult wakeSw;
+        swOk = hostSwitchLogged(wakeSw, gLive.usb3);
+        if (!gLive.sw.stores) gLive.sw = wakeSw;
+        __atomic_store_n(&gLastGctl, wakeSw.now.gctl, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastDctl, wakeSw.now.dctl, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastGsts, wakeSw.now.gsts, __ATOMIC_RELEASE);
+        if (swOk) break;
+        __atomic_store_n(&gLastSwWhy, wakeSw.why ? wakeSw.why : "", __ATOMIC_RELEASE);
+        note("vbus-sleep wake (keep-xhci): hostSwitch attempt %u failed (%s); retrying",
+             tries, wakeSw.why ? wakeSw.why : "?");
+        IOSleep(100);
+      }
+      if (!swOk) failure = "the role switch";
+    } else {
+      failure = vrc != 0 ? "VBUS restore failed" : "GCC/GDSC restore failed";
+    }
+    if (!failure && gLive.x.sane) {
+      const uint64_t op = opAt(gLive.x);
+      __atomic_store_n(&gLastUsbCmd, gHal.rd(op + kOpUsbCmd), __ATOMIC_RELEASE);
+      __atomic_store_n(&gLastUsbSts, gHal.rd(op + kOpUsbSts), __ATOMIC_RELEASE);
+      __atomic_store_n(&gLastPortSc1, gLive.x.maxPorts >= 1 ? gHal.rd(portscAt(gLive.x, 1)) : 0, __ATOMIC_RELEASE);
+      __atomic_store_n(&gLastXhciPwr, uint32_t(gAppleXhci->getPowerState()), __ATOMIC_RELEASE);
+      traceLiveStep(25);
+    } else if (!failure) {
+      traceLiveStep(25);
+    } else {
+      traceLiveStep(24);
+    }
+    __atomic_store_n(&gLastLiveFail, failure ? failure : "", __ATOMIC_RELEASE);
+    gVbusWakeFailed = failure != nullptr;
+    note("vbus-sleep wake (keep-xhci): vbusRc %d clocks %u collapsed %u phy %u sw %u tries %u pwr %u pm %u%s%s",
+         vrc, wake.ok(), wake.usb30WasCollapsed, phyOk, swOk, tries,
+         gAppleXhci ? uint32_t(gAppleXhci->getPowerState()) : 0xffu,
+         __atomic_load_n(&gPmStage, __ATOMIC_ACQUIRE),
+         failure ? ": " : ": handing off to xHCI in 0x27", failure ? failure : "");
+    traceLiveStep(26);
+    gLive.keepXhciSuspended = false;
+    gLive.vbusCutSuspended = false;
+    IOSimpleLockLock(gPort.lock);
+    const bool ack = gPort.pm.finishResume(wake.ok());
+    IOSimpleLockUnlock(gPort.lock);
+    if (ack) self->acknowledgeSetPowerState();
+    return;
+  }
+  // Legacy fallback (erhai-usb-keep-xhci-pm=0 or addPowerChild failed):
   // Release IOPMrootDomain BEFORE starting Sm8750XhciHost so the new controller is allowed to
   // enter power state 3 and assert USBCMD.RS=1 immediately instead of staying halted during wake.
+  gLive.keepXhciSuspended = false;
   gLive.vbusCutSuspended = false;
   IOSimpleLockLock(gPort.lock);
   const bool ack = gPort.pm.finishResume(wake.ok());
@@ -1338,28 +1416,57 @@ void portThread(IOService *self)
         } else {
           const int curOri = usb3Orientation(pins);
           if (curOri >= 0) gLive.savedOrientation = curOri;
+          const bool keepXhci = keepXhciPmMode() && gLive.powerChildAdded && gAppleXhci && gNub;
           gLive.vbusCutSuspended = true;
-          // Tear down xHCI + PHY cleanly while keeping the DWC3 loan held across sleep so
-          // Sm8750Dwc3 skips gadget takeover and wakes straight back to host mode.
-          traceLiveStep(53);
-          liveDown(gLive);
-          traceLiveStep(54);
-          traceLiveStep(55);
-          const sm8750usb::SleepPowerResult down = sm8750usb::sleepPowerDown(gPowerHal);
-          uint32_t skipVbusCut = 0;
-          PE_parse_boot_argn("erhai-usb-skip-vbus-cut", &skipVbusCut, sizeof skipVbusCut);
-          traceLiveStep(56);
-          __atomic_store_n(&gLastDownOk, down.ok() ? 1u : 0u, __ATOMIC_RELEASE);
-          const int vrc = skipVbusCut ? 0 : erhai_power_sleep_vbus(true, 2000);
-          __atomic_store_n(&gLastVbusCutRc, int32_t(vrc), __ATOMIC_RELEASE);
-          if (vrc != 0) traceLiveStep(58);
-          else if (!down.ok()) traceLiveStep(59);
-          else traceLiveStep(57);
-          // liveDown() already tore down xHCI regardless of down.ok() or vrc;
-          // wake MUST always run hostResumeAfterVbusCut() to restore VBUS, clocks, and host mode.
-          hostSuspended = true;
-          note("vbus-sleep off: clocksGated %u (%u) vbusCutRc %d skipCut %u ori %d",
-               down.ok(), down.branchesGated, vrc, skipVbusCut, gLive.savedOrientation);
+          gLive.keepXhciSuspended = keepXhci;
+          if (keepXhci) {
+            // Keep Sm8750XhciHost alive as our power child (kRetainedProp=false forces a clean
+            // slot-260 reset 1->0->3 on wake inside 0x27, before 0x28 notifies userland).
+            const uint32_t childPwr = uint32_t(gAppleXhci->getPowerState());
+            gNub->setProperty(kRetainedProp, kOSBooleanFalse);
+            traceLiveStep(53);
+            const XhciHaltResult halt = haltXhciForVbusCut(gHal, gLive.x);
+            traceLiveStep(54);
+            gPhy.off(kPhyUsb3);
+            gLive.usb3 = false;
+            traceLiveStep(55);
+            const sm8750usb::SleepPowerResult down = sm8750usb::sleepPowerDown(gPowerHal);
+            uint32_t skipVbusCut = 0;
+            PE_parse_boot_argn("erhai-usb-skip-vbus-cut", &skipVbusCut, sizeof skipVbusCut);
+            traceLiveStep(56);
+            __atomic_store_n(&gLastDownOk, (down.ok() && halt.halted) ? 1u : 0u, __ATOMIC_RELEASE);
+            const int vrc = skipVbusCut ? 0 : erhai_power_sleep_vbus(true, 2000);
+            __atomic_store_n(&gLastVbusCutRc, int32_t(vrc), __ATOMIC_RELEASE);
+            if (vrc != 0) traceLiveStep(58);
+            else if (!down.ok()) traceLiveStep(59);
+            else traceLiveStep(57);
+            hostSuspended = true;
+            note("vbus-sleep off (keep-xhci): childPwr %u halted %u (USBSTS %08x%s%s) clocksGated %u (%u) vbusCutRc %d skipCut %u ori %d",
+                 childPwr, halt.halted, halt.usbsts, halt.why[0] ? ": " : "", halt.why,
+                 down.ok(), down.branchesGated, vrc, skipVbusCut, gLive.savedOrientation);
+          } else {
+            // Legacy path: tear down xHCI + PHY cleanly while keeping the DWC3 loan held across sleep so
+            // Sm8750Dwc3 skips gadget takeover and wakes straight back to host mode.
+            traceLiveStep(53);
+            liveDown(gLive);
+            traceLiveStep(54);
+            traceLiveStep(55);
+            const sm8750usb::SleepPowerResult down = sm8750usb::sleepPowerDown(gPowerHal);
+            uint32_t skipVbusCut = 0;
+            PE_parse_boot_argn("erhai-usb-skip-vbus-cut", &skipVbusCut, sizeof skipVbusCut);
+            traceLiveStep(56);
+            __atomic_store_n(&gLastDownOk, down.ok() ? 1u : 0u, __ATOMIC_RELEASE);
+            const int vrc = skipVbusCut ? 0 : erhai_power_sleep_vbus(true, 2000);
+            __atomic_store_n(&gLastVbusCutRc, int32_t(vrc), __ATOMIC_RELEASE);
+            if (vrc != 0) traceLiveStep(58);
+            else if (!down.ok()) traceLiveStep(59);
+            else traceLiveStep(57);
+            // liveDown() already tore down xHCI regardless of down.ok() or vrc;
+            // wake MUST always run hostResumeAfterVbusCut() to restore VBUS, clocks, and host mode.
+            hostSuspended = true;
+            note("vbus-sleep off: clocksGated %u (%u) vbusCutRc %d skipCut %u ori %d",
+                 down.ok(), down.branchesGated, vrc, skipVbusCut, gLive.savedOrientation);
+          }
         }
         session.barred = false;
         IOSimpleLockLock(gPort.lock);

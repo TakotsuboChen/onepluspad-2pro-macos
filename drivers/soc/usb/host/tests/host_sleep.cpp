@@ -597,6 +597,33 @@ int main()
     CHECK(!vbusWakeShouldHoldForPm(2, 0, 10000, 34000));
     CHECK(!vbusWakeShouldHoldForPm(1, 3, 10000, 34000));
     CHECK(!vbusWakeShouldHoldForPm(1, 0, 34000, 34000));
+    CHECK(keepXhciOnVbusSleep(false, 0));
+    CHECK(keepXhciOnVbusSleep(true, 1));
+    CHECK(!keepXhciOnVbusSleep(true, 0));
+  }
+  // haltXhciForVbusCut() masks interrupts and waits for STS_HALT without touching CSS/CRS.
+  {
+    XhciModel hal;
+    Xhci x;
+    x.sane = true;
+    x.capLength = 0x20;
+    x.maxPorts = 2;
+    hal.cmd = kUsbCmdRun | kUsbCmdInte | kUsbCmdHseie | kUsbCmdCss | kUsbCmdCrs | (1u << 10);
+    hal.sts = 0;
+    const XhciHaltResult r = haltXhciForVbusCut(hal, x);
+    CHECK(r.halted && r.usbcmd == (1u << 10) && (r.usbsts & kUsbStsHalted) && !hal.cssSeen && !hal.crsSeen);
+    // Refuse to hang when the controller refuses to halt.
+    XhciModel stuck;
+    stuck.refuseHalt = true;
+    CHECK(!haltXhciForVbusCut(stuck, x).halted);
+    // All-ones MMIO read aborts immediately.
+    XhciModel dead;
+    dead.faultAllOnes = true;
+    const XhciHaltResult rd = haltXhciForVbusCut(dead, x);
+    CHECK(!rd.halted && rd.usbcmd == 0xffffffffu);
+    // Invalid xHCI caps refuses to touch MMIO.
+    Xhci bad;
+    CHECK(!haltXhciForVbusCut(dead, bad).halted);
   }
 
   if (failures) {
