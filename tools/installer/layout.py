@@ -189,7 +189,15 @@ def validate(table):
     need(last.last <= table.last, 'Partition exceeds the disk')
     tail = table.parts[15:]
     linux, macos = ['linux_rootfs', 'linux_data'], [ESP_NAME, NVRAM_NAME, MACOS_NAME]
-    kinds = {(): 'stock', tuple(linux): 'linux', tuple(macos): 'macos', (*linux, *macos): 'linux-macos'}
+    ext = [ESP_NAME, NVRAM_NAME]
+    kinds = {
+        (): 'stock',
+        tuple(linux): 'linux',
+        tuple(macos): 'macos',
+        (*linux, *macos): 'linux-macos',
+        tuple(ext): 'external-macos',
+        (*linux, *ext): 'linux-external-macos',
+    }
     kind = kinds.get(tuple(p.name for p in tail))
     need(kind, 'Unrecognized partition layout')
     for part in tail:
@@ -197,7 +205,8 @@ def validate(table):
     if kind.endswith('macos'):
         need(table.part(ESP_NAME).size >= GIB, 'Unexpected ESP size')
         need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
-        need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
+        if not kind.endswith('external-macos'):
+            need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
     return kind
 
 
@@ -239,6 +248,30 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     blocks = (disk_bytes + SECTOR - 1) // SECTOR
     required = SECTOR * (1 + (blocks + 32767) // 32768 + blocks)
     need(parts[-1].size >= required, f'The system disk store needs {required} bytes; partition has {parts[-1].size}')
+    return Table(table.sectors, table.last, table.guid, parts)
+
+
+def plan_external(table):
+    """Plan internal UFS tail for external USB-C NVMe boot: userdata + macos_esp + macos_nvram (no macos)."""
+    identify(table)
+    need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
+         'Only supported UFS disk geometries (>= 256 GB) are accepted; the disk has '
+         + geometry(table.sectors, SECTOR, table.last))
+    nvram_bytes = CFG['macos_nvram_mib'] * MIB
+    need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
+    esp_blocks = GIB // SECTOR
+    nvram_blocks = nvram_bytes // SECTOR
+    parts = list(table.parts[:14])
+    first = parts[-1].last + 1
+    esp_start = align(first + CFG['android_gib'] * GIB // SECTOR)
+    max_esp_start = ((table.last + 1 - esp_blocks - nvram_blocks) // ALIGN) * ALIGN
+    need(max_esp_start >= esp_start, f'userdata needs at least {CFG["android_gib"]} GiB')
+    parts.append(Partition(15, first, max_esp_start - 1, 'userdata', TYPES['userdata'], ''))
+    cursor = max_esp_start
+    for name, blocks in (('macos_esp', esp_blocks), (NVRAM_NAME, nvram_blocks)):
+        need(blocks > 0 and cursor + blocks - 1 <= table.last, f'No room for {name}')
+        parts.append(Partition(len(parts) + 1, cursor, cursor + blocks - 1, name, TYPES[name], ''))
+        cursor += blocks
     return Table(table.sectors, table.last, table.guid, parts)
 
 

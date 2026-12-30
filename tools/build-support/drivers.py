@@ -252,6 +252,10 @@ def usb_host():
     spec = json.loads((host / 'Sm8750XhciHost.json').read_text())
     spec['objects'] = str(out / 'objects.json')
     (OUTPUT / 'Sm8750XhciHost.json').write_text(json.dumps(spec, indent=2))
+    compile_driver('ErhaiUsbDiskProxy', [host / 'ErhaiUsbDiskProxy/ErhaiUsbDiskProxy.cpp'],
+                   [host / 'ErhaiUsbDiskProxy', INCLUDE],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+                   descriptor=host / 'ErhaiUsbDiskProxy/ErhaiUsbDiskProxy.json')
     shutil.copyfile(host / 'Sm8750UsbHostStackA2.json', OUTPUT / 'Sm8750UsbHostStackA2.json')
 
 

@@ -376,7 +376,7 @@ def extra_version(name):
 SHARED_DRIVERS = {
     'storage': (storage_version, ['ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'SoftwareAES', 'ErhaiBootMailbox']),
     'gpu': (gpu_version, ['Sm8750Gpu']),
-    'usb': (usb_version, ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost']),
+    'usb': (usb_version, ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost', 'ErhaiUsbDiskProxy']),
     'display': (display_version, ['Sm8750Dpu', 'NativeGopDisplay']),
     'input': (input_version, ['ErhaiButtons']),
     'thermal': (thermal_version, ['Sm8750Thermal']),

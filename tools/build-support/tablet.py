@@ -695,6 +695,92 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
     return dict(esp=esp, files=files, version=record, stats=stats)
 
 
+def _write_raw_gpt_size(device, target_bytes, logical):
+    """Relocate backup GPT from LOGICAL end to TARGET_BYTES end on a non-MiB-aligned 512 B disk."""
+    import zlib
+    sector = 512
+    target_sectors = target_bytes // sector
+    if target_sectors <= logical // sector:
+        return
+    fd = os.open(device, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        mbr = bytearray(os.pread(fd, sector, 0))
+        if len(mbr) == sector and mbr[510:512] == b'\x55\xaa' and mbr[450] == 0xEE:
+            struct.pack_into('<I', mbr, 458, min(target_sectors - 1, 0xFFFFFFFF))
+            os.pwrite(fd, mbr, 0)
+        hdr = bytearray(os.pread(fd, sector, sector))
+        if len(hdr) < 92 or hdr[:8] != b'EFI PART':
+            return
+        hsize = struct.unpack_from('<I', hdr, 12)[0]
+        entry_lba = struct.unpack_from('<Q', hdr, 72)[0]
+        num_entries, entry_size = struct.unpack_from('<II', hdr, 80)
+        entries = os.pread(fd, num_entries * entry_size, entry_lba * sector)
+        table_sectors = (len(entries) + sector - 1) // sector
+        backup_entry_lba = target_sectors - 1 - table_sectors
+        backup_hdr_lba = target_sectors - 1
+        last_usable = backup_entry_lba - 1
+        entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+        struct.pack_into('<QQ', hdr, 32, backup_hdr_lba, last_usable)
+        struct.pack_into('<I', hdr, 88, entries_crc)
+        struct.pack_into('<I', hdr, 16, 0)
+        struct.pack_into('<I', hdr, 16, zlib.crc32(hdr[:hsize]) & 0xFFFFFFFF)
+        backup = bytearray(hdr)
+        struct.pack_into('<QQQ', backup, 24, backup_hdr_lba, 1, last_usable)
+        struct.pack_into('<Q', backup, 72, backup_entry_lba)
+        struct.pack_into('<I', backup, 16, 0)
+        struct.pack_into('<I', backup, 16, zlib.crc32(backup[:hsize]) & 0xFFFFFFFF)
+        os.pwrite(fd, hdr, sector)
+        os.pwrite(fd, entries, backup_entry_lba * sector)
+        os.pwrite(fd, backup, backup_hdr_lba * sector)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def assemble_external(device, layout, recipe, downloads, progress=None, *, out=None, module=MODULE,
+                      programs=PROGRAMS, expected_disk_guid=None, **sources):
+    """Assemble the raw 512 B dual-APFS system disk directly onto an external USB-C NVMe whole disk."""
+    began = time.monotonic()
+    out, downloads = _out(out), Path(downloads)
+    info = system_disk.verify_external_target(device, expected_disk_guid=expected_disk_guid)
+    target_bytes = info['size_bytes']
+    logical = (target_bytes // MIB) * MIB
+    workspace = min(WORKSPACE, logical - SCRATCH) // PAGE * PAGE
+    if workspace < system_disk.MIN_DISK_BYTES:
+        raise ValueError(f'External USB disk ({target_bytes // GIB} GiB) needs at least '
+                         f'{(system_disk.MIN_DISK_BYTES + SCRATCH) // GIB} GiB for on-tablet assembly')
+    _, main = system_disk.geometry(logical)
+    grown = (workspace - main[0]) // CHUNK * CHUNK
+    tail = logical - workspace
+    stats = dict(external=True, target_bytes=target_bytes, logical=logical, workspace=workspace, grown=grown)
+    subprocess.run(['blockdev', '--setrw', device], check=True)
+    stats['zeroed'] = zero(device, 0, workspace)
+    disk = loop(device, 0, logical)
+    try:
+        with scratch_filesystem(device, workspace, tail, downloads,
+                                dict(macos=macos_build(), external=True)) as state:
+            stats['scratch'] = state
+            _, esp, files, record, steps = make_system(disk, logical, grown, logical, layout, recipe, downloads,
+                                                       progress, out, stats, module=module, programs=programs,
+                                                       **sources)
+        stage = steps.total // STAGES
+        steps.add(stage)
+        mkapfs = Path(programs) / 'mkapfs'
+        written = system_disk.finish(disk, mkapfs)
+        final = system_disk.volumes(disk, mkapfs)
+        (esp / SCAN / 'disk.json').write_text(json.dumps(final, indent=2) + '\n')
+        stats['finish_pages'] = len(written)
+        with tempfile.TemporaryDirectory() as folder:
+            build_volumes.check(apfs_vm.Local(folder, module, programs), disk, final, Path(folder))
+        steps.add(stage)
+    finally:
+        detach(disk)
+    _write_raw_gpt_size(device, target_bytes, logical)
+    steps.add(stage)
+    stats['total_s'] = round(time.monotonic() - began)
+    return dict(esp=esp, files=files, version=record, stats=stats)
+
+
 def assemble_beside(device, place, layout, recipe, downloads, progress=None, *, out=None, module=MODULE, programs=PROGRAMS,
                     **sources):
     """assemble() beside the system installed on the partition: PLACE names where in blocks free in its container, 'disk' and

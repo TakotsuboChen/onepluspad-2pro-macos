@@ -25,13 +25,13 @@
 #define C_AMBER 0xF5B971
 #define C_PRESSED 0xC9CED8
 
-#define REPO_URL "github.com/yzddmr6/onepluspad-2pro-macos"
+#define REPO_URL "github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme"
 #define LINUX_URL "github.com/yzddmr6/onepluspad-2pro-mainline"
 
 /* ---- text ---- */
 
 enum {
-    S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
+    S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_EXT_USB, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
@@ -54,6 +54,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
     [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
     [S_START] = { "开始", "Start" },
+    [S_EXT_USB] = { "外置 USB 安装", "External USB" },
     [S_OTHER_LANG] = { "English", "中文" },
     [S_THIS_TABLET] = { "这台平板", "This tablet" },
     [S_MODEL] = { "型号", "Model" },
@@ -180,6 +181,7 @@ static const struct name DATA_NAMES[] = {
     { "android_data", "Android 的应用和数据", "Android apps and data" },
     { "android_system", "Android 系统", "The Android system" },
     { "macos_data", "macOS 的全部数据", "All macOS data" },
+    { "external_disk", "外置 USB 硬盘上的全部数据", "All data on the external USB drive" },
     { "linux_data", "Ubuntu 的全部数据", "All Ubuntu data" },
     { "all", "这台平板上的全部数据", "Everything on this tablet" },
     { NULL, NULL, NULL },
@@ -192,12 +194,14 @@ static const struct name STEP_NAMES[] = {
 };
 static const struct name MODE_NAMES[] = {
     { "update", "更新到 %s", "Update to %s" }, { "reinstall-macos", "重装 macOS", "Reinstall macOS" },
+    { "install-external", "安装到外置 USB 硬盘", "Install to external USB drive" },
     { "install", "全新安装", "Clean install" }, { "restore-android", "恢复 Android", "Restore Android" },
     { NULL, NULL, NULL },
 };
 static const struct name MODE_NOTES[] = {
     { "update", "数据全部保留，只换启动文件和内核", "Keeps all data; replaces the boot files and kernel" },
     { "reinstall-macos", "清空 macOS，Android 和 Ubuntu 不动", "Erases macOS; Android and Ubuntu stay" },
+    { "install-external", "macOS 装到外置 USB-C NVMe；已有引导分区时保留内置 Android 数据", "Installs macOS on external USB-C NVMe; keeps Android when ESP exists" },
     { "install", "重新选择布局，清空全部数据，包括 Android 和 Ubuntu", "Choose a layout again; erases everything, Android and Ubuntu too" },
     { "restore-android", "移除 macOS，回到原厂 Android 布局", "Removes macOS and returns to the stock Android layout" },
     { NULL, NULL, NULL },
@@ -504,11 +508,25 @@ static void build_welcome(const cJSON *m)
         snprintf(a, sizeof a, T(S_PROJECT_VERSION), version);
         text(left, a, F44, C_MUTED, 0);
         box(left, 0, 0, 1, 100, -1, -1, 0, 0);
-        lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 40);
-        const cJSON *first = cJSON_GetArrayItem(modes, 0);
-        button(row, 520, 150, T(S_START), 1, on_mode, (void *)(cJSON_IsString(first) ? first->valuestring : "install"));
-        button(row, 360, 150, T(S_OTHER_LANG), 0, on_lang, NULL);
-        button(row, 360, 150, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        int has_ext = 0;
+        const cJSON *mi;
+        cJSON_ArrayForEach(mi, modes)
+            if (cJSON_IsString(mi) && !strcmp(mi->valuestring, "install-external"))
+                has_ext = 1;
+        if (has_ext) {
+            lv_obj_t *row1 = stack(left, LV_FLEX_FLOW_ROW, 40);
+            button(row1, 620, 150, T(S_EXT_USB), 1, on_mode, "install-external");
+            button(row1, 520, 150, T(S_START), 0, on_mode, "install");
+            lv_obj_t *row2 = stack(left, LV_FLEX_FLOW_ROW, 40);
+            button(row2, 360, 140, T(S_OTHER_LANG), 0, on_lang, NULL);
+            button(row2, 360, 140, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        } else {
+            lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 40);
+            const cJSON *first = cJSON_GetArrayItem(modes, 0);
+            button(row, 520, 150, T(S_START), 1, on_mode, (void *)(cJSON_IsString(first) ? first->valuestring : "install"));
+            button(row, 360, 150, T(S_OTHER_LANG), 0, on_lang, NULL);
+            button(row, 360, 150, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        }
     } else {
         text(left, T(S_MAINTAIN), F128, C_FG, 1560);
         layout_text(jstr(installed, "layout"), b, sizeof b);
