@@ -97,7 +97,7 @@ class Progress:
         return self.callback(self.step, min(self.done, self.total), self.total)
 
 
-def zero(path, start, length):
+def zero(path, start, length, progress=None):
     """Make [START, START + LENGTH) of the block device read as zeros: unmapped where the kernel can guarantee the zeros
     (write-zeroes with unmap), written with zeros otherwise (UFS: no WRITE SAME, so the kernel writes zero pages)."""
     fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
@@ -108,7 +108,14 @@ def zero(path, start, length):
             return 'unmap'
         if ctypes.get_errno() not in (errno.EOPNOTSUPP, errno.EINVAL):
             raise OSError(ctypes.get_errno(), f'{path}: fallocate')
-        fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', start, length))
+        if progress:
+            step = 256 * MIB
+            for offset in range(start, start + length, step):
+                count = min(step, start + length - offset)
+                fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', offset, count))
+                progress('download', offset + count - start, length)
+        else:
+            fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', start, length))
         return 'write'
     finally:
         os.close(fd)
@@ -726,12 +733,17 @@ def _write_raw_gpt_size(device, target_bytes, logical):
         backup_hdr_lba = target_sectors - 1
         last_usable = backup_entry_lba - 1
         entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-        struct.pack_into('<QQ', hdr, 32, backup_hdr_lba, last_usable)
+        struct.pack_into('<Q', hdr, 32, backup_hdr_lba)
+        struct.pack_into('<Q', hdr, 40, 34)
+        struct.pack_into('<Q', hdr, 48, last_usable)
         struct.pack_into('<I', hdr, 88, entries_crc)
         struct.pack_into('<I', hdr, 16, 0)
         struct.pack_into('<I', hdr, 16, zlib.crc32(hdr[:hsize]) & 0xFFFFFFFF)
         backup = bytearray(hdr)
-        struct.pack_into('<QQQ', backup, 24, backup_hdr_lba, 1, last_usable)
+        struct.pack_into('<Q', backup, 24, backup_hdr_lba)
+        struct.pack_into('<Q', backup, 32, 1)
+        struct.pack_into('<Q', backup, 40, 34)
+        struct.pack_into('<Q', backup, 48, last_usable)
         struct.pack_into('<Q', backup, 72, backup_entry_lba)
         struct.pack_into('<I', backup, 16, 0)
         struct.pack_into('<I', backup, 16, zlib.crc32(backup[:hsize]) & 0xFFFFFFFF)
@@ -760,7 +772,7 @@ def assemble_external(device, layout, recipe, downloads, progress=None, *, out=N
     tail = logical - workspace
     stats = dict(external=True, target_bytes=target_bytes, logical=logical, workspace=workspace, grown=grown)
     subprocess.run(['blockdev', '--setrw', device], check=True)
-    stats['zeroed'] = zero(device, 0, workspace)
+    stats['zeroed'] = zero(device, 0, workspace, progress)
     disk = loop(device, 0, logical)
     try:
         with scratch_filesystem(device, workspace, tail, downloads,
