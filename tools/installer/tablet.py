@@ -27,6 +27,7 @@ import shutil
 import zlib
 import struct
 import tempfile
+import time
 import urllib.request
 import uuid
 
@@ -347,8 +348,15 @@ class TabletInstaller(main.Installer):
         self.external_usb_disk = find_external_usb_disk(self.path)
         if self.existing in ('external-macos', 'linux-external-macos'):
             self.external_macos = find_external_macos(self.path)
+            deadline = time.monotonic() + (10.0 if self.path("/sys/block") == Path("/sys/block") else 0.0)
+            while self.external_macos is None and time.monotonic() < deadline:
+                time.sleep(0.5)
+                self.external_usb_disk = find_external_usb_disk(self.path)
+                self.external_macos = find_external_macos(self.path)
         else:
             self.external_macos = None
+        print(f'layout={self.existing} external_macos={self.external_macos} '
+              f'external_usb_disk={self.external_usb_disk}', flush=True)
         self.manifest = dict(layout=self.args.layout, model=self.model['name'], files={})
 
     def reconnect(self, timeout=None):
