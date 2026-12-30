@@ -473,6 +473,7 @@ def native(work):
     initramfs_sha = hashlib.sha256(initramfs).hexdigest()
     # Deep idle stays off in this session so the hypervisor does not freeze the watchdog while the guest idles.
     cmdline = ('rdinit=/init erhai.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1 '
+               'usb-storage.quirks=0bda:9210:u '
                f'deferred_probe_timeout=-1 erhai.initrd_sha256={initramfs_sha}').encode()
     payload = hook['write_v2_boot'](kernel_gz, initramfs, dtb, cmdline, options['version'], options['addresses'])
     sealed = work / 'installer.img'

@@ -613,8 +613,25 @@ class Server(tablet.Events):
         active = [n for n in self.progress.steps if self.progress.state[n] == 'active']
         return active[-1] if active else self.progress.steps[0]
 
+    def _dmesg_tail(self):
+        if not Path('/etc/erhai-installer.json').is_file():
+            return ''
+        try:
+            out = subprocess.run(['dmesg'], capture_output=True, text=True, timeout=3, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        lines = out.splitlines()
+        pattern = re.compile(r'usb|uas|scsi|\bsd[a-z]+\b|\bloop\d*\b|i/o|reset|disconnect|ext4|nvme|error', re.I)
+        hits = [line for line in lines if pattern.search(line)][-80:]
+        tail = lines[-30:]
+        merged = hits + [line for line in tail if line not in hits]
+        return '\n'.join(merged)
+
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
+        kernel_log = self._dmesg_tail()
+        if kernel_log:
+            self.report('DMESG\n' + kernel_log)
         log = self.flush_log()
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
         self.send(dict(screen='error', step=step, detail=detail, log=log))

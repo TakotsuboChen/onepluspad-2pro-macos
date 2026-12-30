@@ -7,8 +7,40 @@ export PATH=/bin:/usr/bin LC_ALL=C.UTF-8 HOME=/run
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-# Load UAS so USB-C NVMe enclosures (built with CONFIG_USB_UAS=m) bind instead of being skipped by usb-storage.
+# Realtek RTL9210/RTL9210B (0bda:9210) resets with EIO under Linux UAS during heavy mixed R/W; force BOT (5 Gbps).
+usb_quirks=/sys/module/usb_storage/parameters/quirks
+if [ -w "$usb_quirks" ]; then
+    cur_quirks=$(cat "$usb_quirks" 2>/dev/null || :)
+    case ",$cur_quirks," in
+        *,0bda:9210:u,*) ;;
+        *) printf '%s\n' "${cur_quirks:+$cur_quirks,}0bda:9210:u" >"$usb_quirks" 2>/dev/null || : ;;
+    esac
+fi
+# Load UAS so other USB-C NVMe enclosures (built with CONFIG_USB_UAS=m) bind instead of being skipped by usb-storage.
 [ ! -f /lib/modules/uas.ko ] || insmod /lib/modules/uas.ko 2>/dev/null || :
+# Cover early-enumerated devices if the boot cmdline lacked usb-storage.quirks, and keep USB-C storage awake.
+stabilize_usb_storage() {
+    for u in /sys/bus/usb/devices/*; do
+        [ -f "$u/idVendor" ] && [ -f "$u/idProduct" ] || continue
+        vid=$(cat "$u/idVendor" 2>/dev/null || :)
+        pid=$(cat "$u/idProduct" 2>/dev/null || :)
+        name="${u##*/}"
+        for intf in "$u/${name}:"*; do
+            [ -f "$intf/bInterfaceClass" ] || continue
+            [ "$(cat "$intf/bInterfaceClass" 2>/dev/null || :)" = "08" ] || continue
+            [ ! -w "$u/power/control" ] || echo on >"$u/power/control" 2>/dev/null || :
+            [ "${vid}:${pid}" = "0bda:9210" ] || continue
+            iname="${intf##*/}"
+            drv=$(readlink "$intf/driver" 2>/dev/null || :)
+            case "$drv" in
+                */usb-storage) continue ;;
+                */uas) echo "$iname" >"$intf/driver/unbind" 2>/dev/null || : ;;
+            esac
+            [ ! -w /sys/bus/usb/drivers/usb-storage/bind ] || echo "$iname" >/sys/bus/usb/drivers/usb-storage/bind 2>/dev/null || :
+        done
+    done
+}
+stabilize_usb_storage
 # The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
 mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
@@ -118,8 +150,10 @@ done
 if ! is_device_role; then
     i=0
     until has_external_usb_disk || [ "$i" -ge 12 ]; do
+        stabilize_usb_storage
         i=$((i+1)); sleep 1
     done
+    stabilize_usb_storage
 fi
 set -- /sys/class/udc/*
 udc="${1##*/}"
