@@ -55,9 +55,12 @@ def store_pages(partition_bytes):
     return pages // (MIB // PAGE) * (MIB // PAGE)
 
 
+MIN_DISK_BYTES = 24 * 1024 * MIB  # macOS 27.3 (26C62) with the default account fills 22.2 GiB
+
+
 def geometry(logical):
     """(first byte, bytes) of the iBoot system container and of the main container on a disk of LOGICAL bytes."""
-    if logical % MIB or logical < 24 * 1024 * MIB:   # macOS 27.3 (26C62) with the default account fills 22.2 GiB
+    if logical % MIB or logical < MIN_DISK_BYTES:
         raise ValueError('the system disk must be whole MiB and at least 24 GiB')
     isc = (MIB, ISC_BYTES)
     main = (MIB + ISC_BYTES, logical - MIB - ISC_BYTES - MIB)
@@ -177,7 +180,7 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
                               ('VM', tools.ROLES['V'], False, uuids['VM'])], grow_to=container or main[1], group_with=0)
     image.map.flush()
     image.handle.close()
-    return volumes(disk, mkapfs)
+    return volumes(disk, mkapfs, logical=logical)
 
 
 def gpt_pages(logical, start):
@@ -216,11 +219,12 @@ def finish(disk, mkapfs):
     return written | set(pages)
 
 
-def volumes(disk, mkapfs):
+def volumes(disk, mkapfs, logical=None):
     """For each container of the disk, its window and its volumes: index (the Linux driver's vol=), name, role, UUID, group
     UUID and feature flags, read from the latest checkpoint."""
     tools = volume_tools(mkapfs)
-    logical = size_of(disk)
+    if logical is None:
+        logical = size_of(disk)
     result = {}
     for name, (offset, size) in zip(('isc', 'main'), geometry(logical)):
         image = tools.Image(disk, offset, size)
@@ -666,3 +670,285 @@ class SystemUpdate:
                 return None
             writes, commit = txn.commit()
         return StoreUpdate(self.store, first, writes, txn.copies, commit)
+
+
+def parse_gpt_disk_guid(raw_header, current_lba=1):
+    """Return the uppercase Disk GUID of a 512-byte GPT header at CURRENT_LBA (UEFI 2.10 §5.3.2 Table 5-5)."""
+    if len(raw_header) < SECTOR or raw_header[:8] != b'EFI PART':
+        raise ValueError('not a GPT header')
+    revision, header_size, header_crc, reserved, actual_lba = struct.unpack_from('<IIIIQ', raw_header, 8)
+    if revision != 0x10000 or header_size < 92 or header_size > SECTOR or reserved != 0 or actual_lba != current_lba:
+        raise ValueError('invalid GPT header fields')
+    if zlib.crc32(raw_header[:16] + b'\0\0\0\0' + raw_header[20:header_size]) != header_crc:
+        raise ValueError('GPT header CRC mismatch')
+    return str(uuid.UUID(bytes_le=bytes(raw_header[56:72]))).upper()
+
+
+def _verify_gpt_copy(fd, header_lba, total_bytes, expect_backup_lba=None):
+    """Read and validate one GPT header, its usable bounds, and entry array CRC; return its uppercase Disk GUID."""
+    raw = os.pread(fd, SECTOR, header_lba * SECTOR)
+    guid = parse_gpt_disk_guid(raw, current_lba=header_lba)
+    backup_lba, first_usable, last_usable = struct.unpack_from('<QQQ', raw, 32)
+    entries_lba, entry_count, entry_size, entries_crc = struct.unpack_from('<QIII', raw, 72)
+    if expect_backup_lba is not None and backup_lba != expect_backup_lba:
+        raise ValueError(f'GPT backup LBA {backup_lba} does not match expected {expect_backup_lba}')
+    last_sector = total_bytes // SECTOR - 1
+    if first_usable != 34 or last_usable != last_sector - 33:
+        raise ValueError('GPT usable LBA range mismatch')
+    expected_entries_lba = 2 if header_lba == 1 else last_sector - 32
+    if entries_lba != expected_entries_lba:
+        raise ValueError(f'GPT entries LBA {entries_lba} does not match expected {expected_entries_lba}')
+    table_bytes = entry_count * entry_size
+    if entry_size != 128 or not entry_count or entry_count > 128 or (entries_lba * SECTOR + table_bytes > total_bytes):
+        raise ValueError('invalid GPT entry array geometry')
+    entries = os.pread(fd, table_bytes, entries_lba * SECTOR)
+    if len(entries) != table_bytes or zlib.crc32(entries) != entries_crc:
+        raise ValueError('GPT entries CRC mismatch')
+    return guid
+
+
+def _is_usb_block_device(sys_block, sysfs_root):
+    """True only when SYS_BLOCK's Linux sysfs ancestry passes through the usb bus and never nvme/ufs/mmc."""
+    sys_root = Path(sysfs_root).resolve()
+    real = sys_block.resolve()
+    if (real / 'partition').exists():
+        return False
+    saw_usb = False
+    for node in (real, *real.parents):
+        if node == sys_root or not node.is_relative_to(sys_root):
+            break
+        sub = node / 'subsystem'
+        if sub.is_symlink():
+            bus = sub.resolve().name
+            if bus in ('nvme', 'ufs', 'mmc'):
+                return False
+            if bus == 'usb':
+                saw_usb = True
+    return saw_usb
+
+
+def _disk_paths(target, sys_block):
+    """Return resolved paths for TARGET and all child partition nodes listed under SYS_BLOCK."""
+    paths = {str(target.resolve())}
+    if sys_block.exists():
+        for child in sys_block.iterdir():
+            if child.name.startswith(target.name) and (child / 'partition').exists():
+                paths.add(str((target.parent / child.name).resolve()))
+    return paths
+
+
+def _holders_present(sys_block, dev_name):
+    """Return a holder name if dm-crypt/LVM/md holds the disk or any child partition; fail closed if holders/ is absent."""
+    nodes = [sys_block]
+    if sys_block.exists():
+        nodes.extend(c for c in sys_block.iterdir() if c.name.startswith(dev_name) and (c / 'partition').exists())
+    for node in nodes:
+        holders = node / 'holders'
+        if not holders.exists():
+            return f'{node.name}:holders-unavailable'
+        entries = sorted(p.name for p in holders.iterdir())
+        if entries:
+            return f'{node.name}->{entries[0]}'
+    return None
+
+
+def _source_matches_disk(source, target, blocked):
+    """True if mount/swap SOURCE refers to TARGET, a child partition, or a symlink resolving to one."""
+    base = str(target)
+    if source in blocked:
+        return True
+    if source.startswith(base) and len(source) > len(base):
+        tail = source[len(base):]
+        if tail.isdigit() or (tail.startswith('p') and tail[1:].isdigit()):
+            return True
+    if source.startswith('/dev/'):
+        try:
+            return str(Path(source).resolve()) in blocked
+        except OSError:
+            return False
+    return False
+
+
+def _mounted_on_disk(target, blocked, mounts_path):
+    """Return the mount source targeting TARGET or any child partition, or None."""
+    for line in Path(mounts_path).read_text(encoding='utf-8', errors='replace').splitlines():
+        fields = line.split()
+        if fields and _source_matches_disk(fields[0], target, blocked):
+            return fields[0]
+    return None
+
+
+def _swap_on_disk(target, blocked, swaps_path):
+    """Return the swap source targeting TARGET or any child partition, or fail closed if swaps status is absent."""
+    swaps = Path(swaps_path)
+    if not swaps.exists():
+        raise ValueError(f'{target}: swaps status unavailable ({swaps_path})')
+    for line in swaps.read_text(encoding='utf-8', errors='replace').splitlines()[1:]:
+        fields = line.split()
+        if fields and _source_matches_disk(fields[0], target, blocked):
+            return fields[0]
+    return None
+
+
+def _inspect_existing_disk(fd, total_bytes):
+    """Return (existing_gpt_guid_or_None, other_signature_or_None); fails closed on short reads.
+
+    Detects GPT (primary, physical-end backup, and MiB-aligned backup), MBR, LUKS, APFS, exFAT, NTFS, and ext2/3/4.
+    Whole-disk Btrfs, XFS, ZFS, Linux swap, HFS+, and APM are outside this signature check and must be cleared manually."""
+    lba0 = os.pread(fd, SECTOR, 0)
+    lba1 = os.pread(fd, SECTOR, SECTOR)
+    if len(lba0) != SECTOR or len(lba1) != SECTOR:
+        raise ValueError('short read inspecting LBA 0/1')
+    if lba1[:8] == b'EFI PART':
+        return parse_gpt_disk_guid(lba1, current_lba=1), None
+    backup_candidates = {total_bytes - SECTOR} if total_bytes >= 2 * SECTOR else set()
+    aligned_end = total_bytes // MIB * MIB
+    if aligned_end >= 2 * SECTOR:
+        backup_candidates.add(aligned_end - SECTOR)
+    for offset in sorted(backup_candidates):
+        backup = os.pread(fd, SECTOR, offset)
+        if len(backup) != SECTOR:
+            raise ValueError(f'short read inspecting backup GPT at {offset}')
+        if backup[:8] == b'EFI PART':
+            return parse_gpt_disk_guid(backup, current_lba=offset // SECTOR), None
+    if lba0[:6] == b'LUKS\xba\xbe':
+        return None, 'LUKS'
+    if lba0[32:36] == b'NXSB':
+        return None, 'APFS'
+    if lba0[3:11] in (b'EXFAT   ', b'NTFS    '):
+        return None, lba0[3:11].decode('ascii').strip()
+    if total_bytes >= 2048:
+        ext_magic = os.pread(fd, 2, 1080)
+        if len(ext_magic) != 2:
+            raise ValueError('short read inspecting ext superblock magic')
+        if ext_magic == b'\x53\xef':
+            return None, 'ext2/3/4'
+    if lba0[510:512] == b'\x55\xaa':
+        types = [lba0[446 + 16 * i + 4] for i in range(4)]
+        if any(t not in (0x00, 0xee) for t in types):
+            return None, 'MBR'
+        if 0xee in types:
+            return None, 'protective-MBR-without-valid-GPT'
+    return None, None
+
+
+def _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path):
+    """Validate an already-opened block device descriptor and return its metadata dict."""
+    st = os.fstat(fd)
+    if not stat.S_ISBLK(st.st_mode):
+        raise ValueError(f'{target}: not a block device')
+    dev_name = target.name
+    sys_block = Path(sysfs_root) / 'class' / 'block' / dev_name
+    if not sys_block.exists():
+        raise ValueError(f'{target}: missing sysfs entry {sys_block}')
+    dev_file = sys_block / 'dev'
+    if not dev_file.exists():
+        raise ValueError(f'{target}: missing sysfs dev node {dev_file}')
+    expected_dev = f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
+    actual_dev = dev_file.read_text(encoding='utf-8').strip()
+    if actual_dev != expected_dev:
+        raise ValueError(f'{target}: device number {expected_dev} does not match sysfs {actual_dev}')
+    if (sys_block / 'partition').exists():
+        raise ValueError(f'{target}: refusing partition node; pass the whole disk')
+    if not _is_usb_block_device(sys_block, sysfs_root):
+        raise ValueError(f'{target}: refusing non-USB block device')
+    ro_file = sys_block / 'ro'
+    if not ro_file.exists() or ro_file.read_text(encoding='utf-8').strip() != '0':
+        raise ValueError(f'{target}: device is read-only or ro status is unavailable')
+    sector_size = int((sys_block / 'queue' / 'logical_block_size').read_text(encoding='utf-8').strip())
+    if sector_size != SECTOR:
+        raise ValueError(f'{target}: logical sector size is {sector_size}, expected {SECTOR}')
+    # Linux sysfs class/block/*/size is always in 512-byte units (block/genhd.c).
+    total_bytes = int((sys_block / 'size').read_text(encoding='utf-8').strip()) * SECTOR
+    if total_bytes < MIN_DISK_BYTES:
+        raise ValueError(f'{target}: disk size {total_bytes} is below minimum {MIN_DISK_BYTES}')
+    holder = _holders_present(sys_block, dev_name)
+    if holder:
+        raise ValueError(f'{target}: refusing disk held by device-mapper/raid ({holder})')
+    blocked = _disk_paths(target, sys_block)
+    mounted = _mounted_on_disk(target, blocked, mounts_path)
+    if mounted:
+        raise ValueError(f'{target}: refusing mounted device or partition ({mounted})')
+    swapped = _swap_on_disk(target, blocked, swaps_path)
+    if swapped:
+        raise ValueError(f'{target}: refusing disk with active swap ({swapped})')
+    existing_guid, other_sig = _inspect_existing_disk(fd, total_bytes)
+    if other_sig is not None:
+        raise ValueError(f'{target}: refusing non-GPT populated disk ({other_sig}); clear it explicitly first')
+    if expected_disk_guid is not None:
+        want = str(uuid.UUID(expected_disk_guid)).upper()
+        if existing_guid != want:
+            raise ValueError(f'{target}: GPT Disk GUID {existing_guid} does not match expected {want}')
+    elif existing_guid is not None:
+        raise ValueError(f'{target}: existing GPT Disk GUID {existing_guid} requires expected_disk_guid confirmation')
+    return dict(device=str(target), bytes=total_bytes, sector_bytes=sector_size, existing_gpt_guid=existing_guid)
+
+
+def _require_block_path(device):
+    """Resolve symlinks and verify TARGET is a block device BEFORE opening it with O_RDWR/O_EXCL."""
+    target = Path(device).resolve()
+    st = target.stat()
+    if not stat.S_ISBLK(st.st_mode):
+        raise ValueError(f'{target}: not a block device')
+    return target
+
+
+def verify_external_target(device, expected_disk_guid=None, sysfs_root='/sys', mounts_path='/proc/mounts',
+                           swaps_path='/proc/swaps'):
+    """Validate that DEVICE resolves to an unmounted, unheld, whole-disk 512 B USB target."""
+    target = _require_block_path(device)
+    fd = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        return _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path)
+    finally:
+        os.close(fd)
+
+
+def write_external_disk(os_image, device, uuids, mkapfs, logical=None, expected_disk_guid=None, scratch=None,
+                        sysfs_root='/sys', mounts_path='/proc/mounts', swaps_path='/proc/swaps'):
+    """Assemble the raw 512 B dual-APFS system disk directly onto an external USB block device under O_EXCL.
+
+    Note: system_disk.geometry() requires whole-MiB LOGICAL (defaulting to device size rounded down to whole MiB),
+    so on non-MiB disks the backup GPT sits at target_bytes - SECTOR (explicitly checked by _inspect_existing_disk).
+    The helpers called by assemble() reopen TARGET by path while fd holds the O_EXCL lease."""
+    if logical is not None and (isinstance(logical, bool) or not isinstance(logical, int)):
+        raise ValueError(f'{logical!r}: logical size must be an integer byte count')
+    if os_image is not None and not Path(os_image).is_file():
+        raise ValueError(f'{os_image}: OS image file not found')
+    if not mkapfs or not Path(mkapfs).is_file():
+        raise ValueError(f'{mkapfs}: mkapfs binary not found')
+    if not os.access(mkapfs, os.X_OK):
+        raise ValueError(f'{mkapfs}: mkapfs binary is not executable')
+    target = _require_block_path(device)
+    fd = os.open(target, os.O_RDWR | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        info = _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path)
+        target_bytes = info['bytes'] // MIB * MIB if logical is None else logical
+        if target_bytes > info['bytes']:
+            raise ValueError(f'{target}: requested size {target_bytes} exceeds device capacity {info["bytes"]}')
+        _, main = geometry(target_bytes)
+        if os_image is None:
+            magic = os.pread(fd, 4, main[0] + 32)
+            if magic != b'NXSB':
+                raise ValueError(f'{target}: os_image is required when main container at {main[0]} lacks an APFS NXSB superblock')
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp_dir:
+            layout = assemble(os_image, str(target), target_bytes, uuids, mkapfs, scratch=tmp_dir)
+        os.fsync(fd)
+        want_guid = str(uuid.UUID(bytes_le=uuid.uuid5(NAMESPACE, 'disk').bytes_le)).upper()
+        last_lba = target_bytes // SECTOR - 1
+        mbr = os.pread(fd, SECTOR, 0)
+        if len(mbr) != SECTOR or mbr[510:512] != b'\x55\xaa' or mbr[446 + 4] != 0xee:
+            raise ValueError(f'{target}: protective MBR verification failed')
+        if any(mbr[446 + 16 * i:446 + 16 * (i + 1)] != bytes(16) for i in range(1, 4)):
+            raise ValueError(f'{target}: protective MBR extra partition slots are not zero')
+        mbr_first, mbr_count = struct.unpack_from('<II', mbr, 446 + 8)
+        if mbr_first != 1 or mbr_count != min(last_lba, 0xffffffff):
+            raise ValueError(f'{target}: protective MBR range verification failed')
+        if _verify_gpt_copy(fd, 1, target_bytes, expect_backup_lba=last_lba) != want_guid:
+            raise ValueError(f'{target}: primary GPT Disk GUID verification failed')
+        if _verify_gpt_copy(fd, last_lba, target_bytes, expect_backup_lba=1) != want_guid:
+            raise ValueError(f'{target}: backup GPT Disk GUID verification failed')
+        return layout
+    finally:
+        os.close(fd)
+
