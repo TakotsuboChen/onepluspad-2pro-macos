@@ -25,6 +25,8 @@ import re
 import runpy
 import shlex
 import shutil
+import zlib
+import struct
 import tempfile
 import urllib.request
 import uuid

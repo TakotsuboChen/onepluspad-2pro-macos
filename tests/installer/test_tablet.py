@@ -1956,7 +1956,7 @@ class Protocol(unittest.TestCase):
 
         # 1) connect() failure must still remove the owned /run/erhai-installer-* work directory.
         bad_fb = RecordingFastboot(shell, CFG['disk'])
-        bad_fb.variable = lambda name: 'b' if name == 'current-slot' else fb.variable(name)
+        bad_fb.variable = lambda name: 'c' if name == 'current-slot' else fb.variable(name)
         failed_connect = tablet.TabletInstaller('update', **{**common, 'fastboot': bad_fb})
         with self.assertRaises(ValueError):
             failed_connect.run()
