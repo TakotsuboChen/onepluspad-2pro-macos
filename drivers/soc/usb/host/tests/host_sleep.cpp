@@ -566,6 +566,24 @@ int main()
     CHECK(!shouldRetainOnWake(true, 1, false));
     CHECK(shouldRetainOnWake(true, 1, true));
   }
+  // Post-VBUS-cut liveUp() retry policy bounds.
+  {
+    CHECK(!vbusWakeRetryable(nullptr));
+    CHECK(!vbusWakeRetryable(""));
+    CHECK(!vbusWakeRetryable("VBUS restore failed"));
+    CHECK(!vbusWakeRetryable("GCC/GDSC restore failed"));
+    CHECK(vbusWakeRetryable("the controller does not run"));
+    CHECK(vbusWakeRetryable("Apple's driver did not start"));
+    CHECK(vbusWakeRetryable("a root port has no power"));
+    CHECK(vbusWakeRetryable("previous xHCI still stopping"));
+    CHECK(vbusWakeRetryable("the role switch"));
+    CHECK(vbusWakeCanRetry(1, 0, kVbusWakeRetryBudgetMs, "the controller does not run"));
+    CHECK(vbusWakeCanRetry(2, 13000, kVbusWakeRetryBudgetMs, "the controller does not run"));
+    CHECK(!vbusWakeCanRetry(2, 14000, kVbusWakeRetryBudgetMs, "the controller does not run"));
+    CHECK(!vbusWakeCanRetry(3, 0, kVbusWakeRetryBudgetMs, "the controller does not run"));
+    CHECK(!vbusWakeCanRetry(1, 0, kVbusWakeRetryBudgetMs, "VBUS restore failed"));
+    CHECK(vbusWakeBackoffMs(1) == 500u && vbusWakeBackoffMs(2) == 1000u);
+  }
 
   if (failures) {
     std::printf("host_sleep: %d FAIL\n", failures);
