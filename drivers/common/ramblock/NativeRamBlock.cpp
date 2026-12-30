@@ -29,6 +29,7 @@
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
+#include <Sm8750ExternalRoot.h>
 #include "DirectConcurrent.h"
 #include "DirectUnmap.h"
 #include "VolatileDisk.h"
@@ -607,6 +608,15 @@ public:
     erhai_log::logf("NativeRamBlock: ", "the storage controller failed (%s): the macos partition cannot be opened; Data runs in RAM "
                     "this boot and everything written to it is lost at the next boot", why);
   }
+  // Keeps the object attached to provider until free() (matching the start() failure path); skips registerService() and stops I/O.
+  void retireForExternalRoot() {
+    IOLockLock(gate);
+    online = false;
+    IOLockUnlock(gate);
+    native_ram_block_ready = 0;
+    io.stop();
+  }
+  bool isEmptySystemSeed() const { return isBig && !big.capacity; }
   void attachStore() {
     if (!gate) return;
     IOLockLock(gate);
@@ -617,7 +627,7 @@ public:
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
     // An empty seed is a system disk's: the disk is all in the store the installer wrote (PersistOverlay.h kSystem). The macos
     // partition holds only that store, so any other seed leaves it closed: no other store is ever made or replaced there.
-    const bool systemSeed = isBig && !big.capacity;
+    const bool systemSeed = isEmptySystemSeed();
     if (mode && (sparse.pages || isBig) && !systemSeed) {
       native_data_persist_state = 4;
       IOLog("NativeRamBlock: seed %s is not a system disk's empty seed: the macos partition is not opened; Data is volatile\n", ours);
@@ -930,13 +940,25 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
   ram->publishProject();   // before the wait for the Data store: the image does not depend on it
   // The store is part of NativeUfs's root layout: the disk is published only once NativeUfs has found it or failed for good, so APFS
   // never reads Data before its changed pages are attached.
-  if (native_ufs_store_mode()) {
+  const unsigned mode = native_ufs_store_mode();
+  if (mode) {
     if (OSDictionary *matching = IOService::resourceMatching("NativeUfsRoot")) {
       if (IOService *resources = IOService::waitForMatchingService(matching)) resources->release();
       matching->release();
     }
     const char *why = nullptr;
-    if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
+    const int result = native_ufs_store_result(&why);
+    if (ram->isEmptySystemSeed() && result == external_root::kUfsRootNoMacos) {
+      IOLog("NativeRamBlock: empty system seed without internal macos partition; skipping Data disk for external root\n");
+      ram->retireForExternalRoot();
+      ram->release();
+      return;
+    }
+    if (result == external_root::kUfsRootNoMacos) {
+      IOLog("NativeRamBlock: no internal macos partition; Data runs in RAM this boot\n");
+    } else if (result < 0) {
+      ram->storeUnavailable(why ? why : "native-ufs-root=0");
+    }
   }
   ram->attachStore();
   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
