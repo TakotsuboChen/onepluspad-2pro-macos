@@ -911,22 +911,6 @@ bool hasRootPowerParent(IOService *svc)
   return found;
 }
 
-void Sm8750UsbHostNub::joinPMtree(IOService *driver)
-{
-  if (driver && gUsbHostSelf && keepXhciPmMode()) {
-    const IOReturn rc = gUsbHostSelf->addPowerChild(driver);
-    note("nub: joinPMtree(%s) -> Sm8750UsbHost (addPowerChild %#x)",
-         driver->getMetaClass()->getClassName(), rc);
-    if (rc == kIOReturnSuccess) {
-      gLive.powerChildAdded = true;
-      return;
-    }
-  }
-  note("nub: joinPMtree(%s) -> default platform tree",
-       driver ? driver->getMetaClass()->getClassName() : "?");
-  IOService::joinPMtree(driver);
-}
-
 // Snapshot direct IOPMrootDomain power children still below MaxPowerState (public IOKit only).
 // Double-buffered so gSleepWdCall can embed the snapshot in wd2 with zero locks or allocations.
 void snapshotRootPmBlockers(IOService *self, const char *tag, uint64_t pmAgeMs, bool publish)
@@ -1589,6 +1573,22 @@ void portThread(IOService *self)
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------ the service
+void Sm8750UsbHostNub::joinPMtree(IOService *driver)
+{
+  if (driver && gUsbHostSelf && keepXhciPmMode()) {
+    const IOReturn rc = gUsbHostSelf->addPowerChild(driver);
+    note("nub: joinPMtree(%s) -> Sm8750UsbHost (addPowerChild %#x)",
+         driver->getMetaClass()->getClassName(), rc);
+    if (rc == kIOReturnSuccess) {
+      gLive.powerChildAdded = true;
+      return;
+    }
+  }
+  note("nub: joinPMtree(%s) -> default platform tree",
+       driver ? driver->getMetaClass()->getClassName() : "?");
+  IOService::joinPMtree(driver);
+}
+
 class Sm8750UsbHost : public IOService {
   OSDeclareDefaultStructors(Sm8750UsbHost)
   static void thread(void *self, wait_result_t);
