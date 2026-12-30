@@ -1013,7 +1013,7 @@ class TabletInstaller(main.Installer):
     def external_system_view(self):
         """Read (xid, {slot: (role, uuid)}) directly from the main APFS partition on external USB-C NVMe."""
         tools = system_disk.volume_tools()
-        disk = system_disk.PlainDisk(self.path(self.external_macos['device']), 0)
+        disk = system_disk.PlainDisk(self.path(self.external_macos['disk']), self.external_macos['offset'])
         try:
             txn = tools.Transaction(system_disk.DiskWindow(disk, 0))
             return txn.old_xid, system_disk.volumes_of(txn, tools)
