@@ -70,7 +70,8 @@ struct OtgSource {
     // The next write. The boost waits for the charge pumps, which connect VBUS to the battery.
     Step due(bool pumpsOff, uint64_t now) const {
         if (!boostMa || inFlight || now < retryAt) return None;
-        for (Step s : {Off, ApEnable, Switch, Current, On})
+        static constexpr Step kOrder[] = {Off, ApEnable, Switch, Current, On};
+        for (Step s : kOrder)
             if ((owed & s) && (s != On || pumpsOff)) return s;
         return None;
     }
