@@ -233,7 +233,8 @@ class Installer:
         slots = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_a=(\S+)$', raw, re.M)
         need(slots, 'The installer environment did not report the slots')
         active, self.android, self.wanted = slots.groups()
-        need(active == 'a', 'Only active slot A is supported')
+        allowed = ('a', 'b') if getattr(self.args, 'fastboot', None) == 'local' else ('a',)
+        need(active in allowed, 'Only active slot A is supported')
         self.raw = raw
         self.table = parse(raw)
         self.existing = validate(self.table)

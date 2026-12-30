@@ -343,5 +343,27 @@ class ExternalOtaTests(unittest.TestCase):
             inst.mark_boot.assert_called_once()
             inst.fb.run.assert_called_once_with('reboot')
 
+    def test_read_tablet_allows_slot_b_only_for_local_installer(self):
+        import main as inst_main
+        sample = (
+            'MODEL=OnePlus,erhai-opd2413\n'
+            'CMDLINE=rdinit=/init erhai.installer=1 oplusboot.serialno=S oplusboot.prjname=24926\n'
+            'SECTOR=4096\n'
+            'SLOTS active=b android=b vendor_boot_a=-\n'
+            'MOUNTS\n'
+        )
+        for fb_mode, should_pass in (('local', True), ('fastboot', False)):
+            obj = inst_main.Installer.__new__(inst_main.Installer)
+            obj.args = mock.Mock(fastboot=fb_mode, serial='S')
+            obj.manifest = None
+            obj.boot_identity = mock.Mock(return_value=['24926'])
+            with mock.patch.object(inst_main, 'parse', side_effect=RuntimeError('PARSED_OK')),                  mock.patch.object(inst_main, 'BOARD', {'CONFIG': {'variants': [{'product': 'OnePlus Pad 2 Pro'}]}, 'DTS': Path('erhai.dts')}):
+                if should_pass:
+                    with self.assertRaisesRegex(RuntimeError, 'PARSED_OK'):
+                        obj.read_tablet(sample)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Only active slot A is supported'):
+                        obj.read_tablet(sample)
+
 if __name__ == '__main__':
     unittest.main()
