@@ -19,7 +19,7 @@ import traceback
 import urllib.request
 
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, PARTITIONS, plan, shares
 import seed_settings  # in image/, which main puts on the path
 
 RELEASE = Path('/opt/erhai/release.json')
@@ -427,6 +427,7 @@ class Server(tablet.Events):
             {'linux'} if probe.existing == 'linux' else set())
         layout = self.layout or installed
         keep, erase = [], []
+        ext_sizes = None
         if self.mode == 'install':
             erase = ['android_data'] + [f'{s}_data' for s in ('linux', 'macos') if s in had]
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
@@ -446,10 +447,18 @@ class Server(tablet.Events):
         elif self.mode in ('update', 'update-installer'):
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'),
                                    ('macos', 'macos_data')) if s in had]
-            table = probe.table if self.mode == 'update' else None
+            if self.mode == 'update' and probe.external_macos is not None:
+                table = None
+                ext_sizes = [[system, probe.external_macos['size'] // GIB if system == 'macos'
+                              else sum(probe.table.part(name).size for name in PARTITIONS[system]) // GIB]
+                             for system in reversed(LAYOUT_SYSTEMS[layout])]
+            else:
+                table = probe.table if self.mode == 'update' else None
+                ext_sizes = None
         else:
             erase, keep, layout, table = ['all'], ['android_system'], None, None
-        sizes = [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())]
+        sizes = ext_sizes if ext_sizes is not None else (
+            [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())])
         progress = self.new_progress()
         seconds = sum(progress.total[n] / nominal_rate(n) for n in progress.steps)
         return dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),

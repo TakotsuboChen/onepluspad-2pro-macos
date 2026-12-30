@@ -225,5 +225,123 @@ class ExternalOtaTests(unittest.TestCase):
         finally:
             img.unlink(missing_ok=True)
 
+    def test_external_update_confirm_and_run_end_to_end(self):
+        import contextlib
+        import setup_server
+        import system_disk
+
+        def make_ext_table():
+            model = layout.VARIANTS[layout.DEFAULT_MODEL]
+            fixed = [layout.Partition(p['number'], p['first'], p['last'], p['name'], p['type'], str(uuid.uuid4()).upper())
+                     for p in layout.protected(layout.DEFAULT_MODEL)]
+            user_start = model['super_last_lba'] + 1
+            user_last = user_start + 120 * layout.GIB // layout.SECTOR - 1
+            esp_start = layout.align(user_last + 1)
+            esp_last = esp_start + layout.GIB // layout.SECTOR - 1
+            nv_start = esp_last + 1
+            nv_last = nv_start + layout.CFG['macos_nvram_mib'] * layout.MIB // layout.SECTOR - 1
+            parts = fixed + [
+                layout.Partition(15, user_start, user_last, 'userdata', layout.ANDROID, str(uuid.uuid4()).upper()),
+                layout.Partition(16, esp_start, esp_last, 'macos_esp', layout.EFI, str(uuid.uuid4()).upper()),
+                layout.Partition(17, nv_start, nv_last, 'macos_nvram', layout.NVRAM, str(uuid.uuid4()).upper()),
+            ]
+            return layout.Table(layout.CFG['disk_sectors'], layout.CFG['disk_sectors'] - 6, str(uuid.uuid4()).upper(), parts)
+
+        tbl = make_ext_table()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            esp_root = td / 'esp'
+            (esp_root / 'EFI/DARWIN/scan').mkdir(parents=True)
+            (esp_root / 'EFI/UniXNU').mkdir(parents=True)
+            out_dir = td / 'out'
+            out_dir.mkdir()
+            (out_dir / 'BOOT.BIN').write_bytes(b'NEWBOOT')
+            (out_dir / 'VERSION').write_text(json.dumps(dict(version='1.0.1', macos='27.3.1 (26C91)',
+                                                             root_code_sha256='R', disk_bytes=123)))
+            (out_dir / 'UniXNU.efi').write_bytes(b'NEWEFI')
+            (esp_root / 'EFI/DARWIN/BOOT.BIN').write_bytes(b'OLDBOOT')
+            (esp_root / 'EFI/DARWIN/VERSION').write_text(json.dumps(dict(version='1.0.0', macos='27.3.1 (26C91)',
+                                                                         root_code_sha256='R', disk_bytes=123)))
+            (esp_root / 'EFI/DARWIN/scan/disk.json').write_text(json.dumps(dict(main=dict(volumes=[
+                dict(index=0, role=1, uuid='U0'), dict(index=2, role=16, uuid='U2')]))))
+            (esp_root / 'EFI/DARWIN/scan/root-inventory.json').write_text(json.dumps(dict(records=[])))
+
+            class FakeProbe:
+                def assembly(self):
+                    return dict(update_bytes=lambda: 100 << 20)
+                existing = 'external-macos'
+                table = tbl
+                external_macos = dict(disk='/dev/sdg', device='/dev/sdg2', offset=0, size=237 * layout.GIB, sector=512)
+                def installed_layout(self):
+                    return 'android-macos'
+                def power(self):
+                    return 90, False
+                def new_macos(self):
+                    return None
+
+            srv = setup_server.Server.__new__(setup_server.Server)
+            srv.probe = FakeProbe()
+            srv.mode = 'update'
+            srv.layout = 'android-macos'
+            srv.sizes = {}
+            srv.change = None
+            srv.target_release = None
+            srv.region = 'zh_CN'
+            srv.events = None
+            srv.progress = None
+            srv.esp = dict(environment="EFI/erhai-installer/1.0.1-test")
+            msg = srv.confirm()
+            self.assertEqual(msg['screen'], 'confirm')
+            self.assertEqual(msg['mode'], 'update')
+            self.assertEqual(msg['erase'], [])
+            self.assertEqual(msg['keep'], ['android_data', 'android_system', 'macos_data'])
+            self.assertEqual(msg['sizes'], [['android', 120], ['macos', 237]])
+
+            # Exercise TabletInstaller.update() external branch end-to-end
+            inst = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+            inst.mode = 'update'
+            inst.table = tbl
+            inst.existing = 'external-macos'
+            inst.boot_part = 'boot_b'
+            inst.slot = 'b'
+            inst.work = td / 'work'
+            inst.work.mkdir()
+            (inst.work / 'live-boot_b.img').write_bytes(b'BOOTIMG')
+            inst.outputs = {}
+            inst.manifest = {}
+            inst.args = mock.Mock(layout='android-macos')
+            inst.external_macos = dict(disk='/dev/sdg', device='/dev/sdg2', offset=0, size=237 * layout.GIB, sector=512)
+            inst.events = mock.Mock()
+            inst.channel = mock.Mock()
+            inst.fb = mock.Mock()
+            inst.check_power = mock.Mock()
+            inst.assembly = mock.Mock(return_value=dict(preflight=lambda: None))
+            inst.installed_layout = mock.Mock(return_value='android-macos')
+            inst.fetch_env = mock.Mock()
+            inst.boot_components = mock.Mock(return_value=dict(
+                payload=out_dir / 'BOOT.BIN', version=out_dir / 'VERSION', uni_xnu_efi=out_dir / 'UniXNU.efi'))
+            inst.inspect_boot = mock.Mock(return_value=(True, {'have_android': 1}))
+            inst.keeps_boot = mock.Mock(return_value=True)
+            inst.write_boot = mock.Mock()
+            inst.mark_boot = mock.Mock()
+            inst.esp = lambda write=False, table=None: contextlib.nullcontext(esp_root)
+            fake_img = td / 'ext.img'
+            fake_img.write_bytes(b'NXSB' + bytes(system_disk.PAGE - 4))
+            inst.channel.path.return_value = fake_img
+            class FakeTxn:
+                def __init__(self, source):
+                    assert source.read([0])[0][:4] == b'NXSB'
+                    self.old_xid = 99
+            fake_tools = mock.Mock(Transaction=FakeTxn)
+            with mock.patch.object(system_disk, 'volume_tools', return_value=fake_tools),                  mock.patch.object(system_disk, 'volumes_of', return_value={0: (1, 'U0'), 2: (16, 'U2')}),                  mock.patch.object(tablet.macos_release, 'release', return_value=dict(root_code_sha256='R')),                  mock.patch.object(tablet.macos_release, 'system_code', return_value='R'):
+                inst.update()
+            self.assertEqual((esp_root / 'EFI/DARWIN/BOOT.BIN').read_bytes(), b'NEWBOOT')
+            self.assertEqual((esp_root / 'EFI/DARWIN/BOOT.PREV.BIN').read_bytes(), b'OLDBOOT')
+            self.assertEqual((esp_root / 'EFI/UniXNU/UniXNU.efi').read_bytes(), b'NEWEFI')
+            self.assertEqual(json.loads((esp_root / 'EFI/DARWIN/VERSION').read_text())['version'], '1.0.1')
+            inst.write_boot.assert_not_called()
+            inst.mark_boot.assert_called_once()
+            inst.fb.run.assert_called_once_with('reboot')
+
 if __name__ == '__main__':
     unittest.main()
