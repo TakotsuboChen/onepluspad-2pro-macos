@@ -27,29 +27,52 @@ struct OtgSource {
     uint32_t command = 0;             // the last one
     uint64_t commandAt = 0, retryAt = 0;
     bool powered = false;             // VBUS as read is up on the firmware's request
+    bool sleepCut = false;            // external-root s2idle cut: keep 5 V OTG boost off across sleep
+    bool wakeRestore = false;         // restore 5 V OTG boost after sleep cut if no external source attached
     Record log[kRecords];
     unsigned logged = 0;
     bool changed = false;             // the log, since the owner last looked
 
-    bool requested() const { return command == PBM_NOTIFY_OTG_ENABLE; }
+    bool requested() const { return command == PBM_NOTIFY_OTG_ENABLE || (wakeRestore && !sleepCut); }
     static uint32_t property(Step s) {
         return s == Current ? PbmPropOplusOtgCurrent : s == ApEnable ? PbmPropOplusOtgApEnable :
             s == Switch ? PbmPropOplusOtgSwitch : PbmPropOplusOtgVbus;
     }
     uint32_t value(Step s) const { return s == Current ? boostMa : s != Off; }
 
+    // External-root s2idle cut/restore: Off cancels pending boost; restore always issues a real On write.
+    void requestSleepCut(bool cut) {
+        retryAt = 0;
+        if (cut) {
+            sleepCut = true;
+            wakeRestore = false;
+            owed = uint8_t((owed & (ApEnable | Switch)) | Off);
+        } else {
+            sleepCut = false;
+            wakeRestore = true;
+            owed = uint8_t((owed & ~Off) | Current | On);
+        }
+    }
+    void cancelWakeRestore() {
+        wakeRestore = false;
+        if (command != PBM_NOTIFY_OTG_ENABLE) owed = uint8_t(owed & ~(Current | On));
+    }
     // An Off still owed goes out before a new On.
     void notified(uint32_t what, uint64_t now) {
         if (what != PBM_NOTIFY_OTG_ENABLE && what != PBM_NOTIFY_OTG_DISABLE) return;
         command = what; commandAt = now; retryAt = 0;
-        if (requested()) owed |= Current | On;
-        else owed = uint8_t((owed & (ApEnable | Switch)) | Off);
+        if (what == PBM_NOTIFY_OTG_ENABLE) {
+            if (!sleepCut) owed |= Current | On;
+        } else {
+            wakeRestore = false;
+            owed = uint8_t((owed & (ApEnable | Switch)) | Off);
+        }
     }
     // The next write. The boost waits for the charge pumps, which connect VBUS to the battery.
     Step due(bool pumpsOff, uint64_t now) const {
         if (!boostMa || inFlight || now < retryAt) return None;
-        for (uint8_t s = Off; s <= Switch; s = uint8_t(s << 1))
-            if ((owed & s) && (s != On || pumpsOff)) return Step(s);
+        for (Step s : {Off, ApEnable, Switch, Current, On})
+            if ((owed & s) && (s != On || pumpsOff)) return s;
         return None;
     }
     void sent(Step s, uint64_t now) {
@@ -65,6 +88,7 @@ struct OtgSource {
     void answered(int32_t result, uint64_t now) {
         Record &r = last();
         r.result = result; r.answerMs = uint32_t(now - r.at); r.answered = changed = true;
+        if (!result && inFlight == On && !sleepCut) wakeRestore = false;
         if (result && inFlight != Current && wanted(inFlight)) {
             owed |= inFlight;
             retryAt = now + Levers::retryMs;
@@ -90,7 +114,7 @@ struct OtgSource {
     // The channel to the firmware is new. Its service restarted: the boost is off and detection disabled; else only the answer in
     // flight is lost.
     void reset(bool restarted) {
-        if (restarted) { owed = ApEnable | Switch; command = 0; powered = false; }
+        if (restarted) { owed = ApEnable | Switch; command = 0; powered = false; wakeRestore = false; }
         else if (inFlight && wanted(inFlight)) owed |= inFlight;
         inFlight = None;
         retryAt = 0;
