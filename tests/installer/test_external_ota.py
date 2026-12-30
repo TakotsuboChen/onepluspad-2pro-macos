@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO / 'image'))
 
 import boot_slot
 import layout
+import setup_server
 import tablet
 
 
@@ -391,7 +392,7 @@ class ExternalOtaTests(unittest.TestCase):
             for ext in (True, False):
                 inst.external_macos = {'disk': '/dev/sdg'} if ext else None
                 inst.boot_components()
-            self.assertEqual([c['external'] for c in calls], [True, False])
+            self.assertEqual([c.get('external', False) for c in calls], [True, False])
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -410,6 +411,58 @@ class ExternalOtaTests(unittest.TestCase):
                 bs_tablet['boot_files'](fake_build, td, td / 'd.json', td / 'i.json', td / 's.img', td / 't.tc',
                                         td / 'p.img', {'main': {'volumes': [{'role': 1, 'uuid': 'U'}]}}, td / 'out')
             self.assertEqual(captured, [bs_tablet['EXTERNAL_BOOT_ARGS'], ()])
+
+    def test_refresh_external_usb_updates_welcome_only_when_idle(self):
+        srv = setup_server.Server(lambda _line: None, release={'version': '1.1.0'})
+        sent = []
+        srv.send = lambda msg, remember=True: (sent.append(msg), srv.history.__setitem__(slice(None), [msg]) if remember else None)
+        probe = mock.Mock()
+        probe.path = Path('/nonexistent')
+        probe.existing = 'android'
+        probe.external_usb_disk = None
+        probe.external_macos = None
+        srv.probe = probe
+        srv.history = [{'screen': 'welcome'}]
+        srv.welcome = lambda saved=False: {'screen': 'welcome', 'modes': ['install-external', 'install'] if probe.external_usb_disk else ['install']}
+        disk = {'device': '/dev/sdg', 'size': 256 * 1024**3, 'sector': 512, 'guid': 'G'}
+        with mock.patch.object(setup_server.tablet, 'find_external_usb_disk', return_value=disk),              mock.patch.object(setup_server.Path, 'exists', return_value=False):
+            # Ignored off the welcome screen
+            srv.history = [{'screen': 'account'}]
+            self.assertFalse(srv.refresh_external_usb())
+            self.assertEqual(sent, [])
+            # Updates welcome when NVMe is plugged in after unplugging PC cable
+            srv.history = [{'screen': 'welcome'}]
+            self.assertTrue(srv.refresh_external_usb())
+            self.assertEqual(probe.external_usb_disk, disk)
+            self.assertEqual(sent[-1]['modes'], ['install-external', 'install'])
+            # No duplicate redraw when unchanged
+            self.assertFalse(srv.refresh_external_usb())
+            self.assertEqual(len(sent), 1)
+
+    def test_install_external_confirm_reports_sizes(self):
+        from layout import Partition, Table, GIB
+        srv = setup_server.Server(lambda _line: None, release={'version': '1.1.0'})
+        srv.mode = 'install-external'
+        srv.layout = 'android-macos'
+        srv.change = None
+        srv.target_release = None
+        srv.new_progress = lambda: mock.Mock(total={'check': 1}, steps=('check',))
+        probe = mock.Mock()
+        probe.installed_layout.return_value = None
+        probe.existing = 'android'
+        probe.external_macos = None
+        probe.external_usb_disk = {'device': '/dev/sdg', 'size': 240 * GIB, 'sector': 512, 'guid': 'G'}
+        probe.table = Table(1000, 994, 'T', [
+            Partition(1, 0, (200 * GIB // 4096) - 1, 'userdata', 'U', ''),
+            Partition(2, 200 * GIB // 4096, 200 * GIB // 4096 + 9, 'macos_esp', 'E', ''),
+            Partition(3, 200 * GIB // 4096 + 10, 200 * GIB // 4096 + 19, 'macos_nvram', 'N', ''),
+        ])
+        srv.probe = probe
+        with mock.patch.dict(setup_server.PARTITIONS, {'android': ('userdata',), 'macos': ('macos',)}):
+            msg = srv.confirm()
+        self.assertEqual(msg['erase'], ['external_disk'])
+        self.assertEqual(msg['keep'], ['android_data', 'android_system'])
+        self.assertEqual(msg['sizes'], [['android', 200], ['macos', 240]])
 
 if __name__ == '__main__':
     unittest.main()
