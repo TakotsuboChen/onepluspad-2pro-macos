@@ -19,7 +19,7 @@ import traceback
 import urllib.request
 
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, PARTITIONS, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, PARTITIONS, plan, plan_external, shares
 import seed_settings  # in image/, which main puts on the path
 
 RELEASE = Path('/opt/erhai/release.json')
@@ -228,6 +228,42 @@ class Server(tablet.Events):
         while not Path(HOST).exists():
             time.sleep(1)
         self.guarded(self.yield_to_host)
+
+    def refresh_external_usb(self):
+        """Re-scan attached USB-C NVMe drives while idle on the welcome screen (e.g. after unplugging the PC cable)."""
+        def idle():
+            return (self.probe is not None and not self.stopping and self.checking is None
+                    and not (self.worker and self.worker.is_alive())
+                    and (self.current() or {}).get('screen') == 'welcome'
+                    and not Path(HOST).exists())
+        if not idle() or not self.turn.acquire(blocking=False):
+            return False
+        try:
+            if not idle():
+                return False
+            try:
+                found = tablet.find_external_usb_disk(self.probe.path)
+                ext_macos = self.probe.external_macos
+                if self.probe.existing in ('external-macos', 'linux-external-macos'):
+                    ext_macos = tablet.find_external_macos(self.probe.path) if found is not None else None
+            except OSError:
+                return False
+            if found == self.probe.external_usb_disk and ext_macos == self.probe.external_macos:
+                return False
+            self.probe.external_usb_disk = found
+            self.probe.external_macos = ext_macos
+            self.send(self.welcome())
+            return True
+        finally:
+            self.turn.release()
+
+    def watch_external_usb(self, interval=1.5):
+        while not self.stopping:
+            time.sleep(interval)
+            try:
+                self.refresh_external_usb()
+            except Exception as error:
+                self.report(f'USB rescan skipped: {error}')
 
     # The tablet.
 
@@ -439,6 +475,18 @@ class Server(tablet.Events):
             keep = ([k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
                      if s in had] if has_esp else ['android_system'])
             table = None
+            ext_info = probe.external_macos if probe.external_macos is not None else probe.external_usb_disk
+            if ext_info is not None:
+                try:
+                    src_table = probe.table if has_esp else plan_external(probe.table)
+                    ext_sizes = []
+                    for system in reversed(LAYOUT_SYSTEMS[layout]):
+                        if system == 'macos':
+                            ext_sizes.append([system, ext_info['size'] // GIB])
+                        elif all(any(p.name == name for p in src_table.parts) for name in PARTITIONS[system]):
+                            ext_sizes.append([system, sum(src_table.part(name).size for name in PARTITIONS[system]) // GIB])
+                except ValueError:
+                    ext_sizes = None
         elif self.mode == 'reinstall-macos':
             erase = ['macos_data']
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
@@ -708,6 +756,7 @@ def main():
     server = Server(send, release=release)
     server.start()
     threading.Thread(target=server.watch_host, daemon=True).start()
+    threading.Thread(target=server.watch_external_usb, daemon=True).start()
     for line in ui.stdout:
         try:
             action = json.loads(line)

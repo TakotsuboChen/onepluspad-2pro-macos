@@ -1,10 +1,18 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 外置 USB-C NVMe 软分叉完整指南 / External USB-C NVMe Guide
 
-本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉（Soft Fork）**，目标是在**不破坏平板内置 Android 数据、不修改内置系统分区布局**的前提下，让一加平板 2 Pro / OPPO Pad 4 Pro / OnePlus Pad 3 从外置 USB-C NVMe 固态硬盘原生运行 macOS，并保持与上游一致的安装、OTA 更新与恢复体验。
+本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉（Soft Fork）**，目标是让一加平板 2 Pro / OPPO Pad 4 Pro / OnePlus Pad 3 从外置 USB-C NVMe 固态硬盘原生运行 macOS（**已有 `macos_esp` + `macos_nvram` 时完整保留内置 Android 数据与分区布局；纯原厂新机首次安装需收缩 `userdata` 创建这两个引导分区并清空一次 Android 数据**，确认页会明确列出），并保持与上游一致的安装、OTA 更新与恢复体验。
 
 > **重要提示**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 中明确说明不收录外置硬盘启动（以免维护两套安装与恢复路径）。  
 > **所有与外置 USB-C NVMe 启动、断电休眠或本分支更新器相关的问题，请在[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/issues) 提交，不要提交到上游官方仓库。**
+
+---
+
+## 为什么要做这个分支 & 存储占用
+
+- **背景与初衷**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动（避免同时维护两套安装与恢复路径）。本软分叉在不改动上游 `main`/`dev` 镜像分支的前提下，让不想牺牲平板内置 UFS 空间的用户把 macOS 完整装到外置 USB-C NVMe 盘上，方便扩容或更换硬盘，并叠加 VBUS 断电 `s2idle` 低功耗休眠（实测整夜 `9h48m` 仅掉 `1%`，约 `0.10%/h`）。
+- **内置 UFS 占用（合计仅 `1.01 GiB`）**：无内置 `macos` 分区，仅创建 **`1 GiB` `macos_esp`**（实机已用约 `613 MB` / 剩余 `409 MB`，含 `BOOT.BIN`、`BOOT.PREV.BIN`、原厂备份与在线安装环境）+ **`8 MiB` `macos_nvram`**。
+- **外置 NVMe 占用**：使用**整盘**（图形化 `install-external` 要求 ≥ 48 GiB，本地源码 `system_disk.py` 最低 ≥ 24 GiB，推荐 ≥ 128 GiB）；macOS 系统卷实测约占 **`13 GiB`**（`237.5 GiB` 盘上剩余约 `198 GiB+` 可用）。
 
 ---
 
@@ -13,11 +21,11 @@
 | 维度 | 上游 `yzddmr6/onepluspad-2pro-macos` | 本分支 `external-usb-nvme` |
 | :--- | :--- | :--- |
 | **macOS 系统盘位置** | 内置 UFS `macos` 分区 | 外置 USB-C NVMe 整盘（512 B 扇区 GPT） |
-| **是否改动内置 Android 数据** | 全新安装需重分区并清空 | 支持保留内置 Android（仅在内置 `macos_esp` 放置引导） |
+| **是否改动内置 Android 数据** | 全新安装需重分区并清空 | 已有 `macos_esp` 时完整保留；纯原厂新机首次切分 `macos_esp`/`macos_nvram` 会清空一次 Android 数据 |
 | **存储链路与速度** | 内置 UFS（顺序读约 4.35 GB/s） | USB 3.2 Gen 1（5 Gbps 限速，实测约 400–450 MB/s） |
 | **深度休眠（`s2idle`）** | 约 2% / 晚 | 睡眠自动切断 USB-C 5 V VBUS + 盘代理冻结/验 `xid` 续播；整夜 9h48m 掉电 `1%`（`62% -> 61%`，约 `0.10%/h`，DDR 驻留 `99.86%`） |
 | **OTA 在线更新** | `ErhaiStatus` → 启动菜单 → `installer.img` | **完全一致**，端点指向本仓库 Releases（仅跟踪正式版） |
-| **首次图形化安装** | `installer.img` 触控向导 | 目标对齐上游：同构 `installer.img`（当前支持图形化外置 OTA，全新外置安装入口持续完善中） |
+| **首次图形化安装** | `installer.img` 触控向导 | 同构 `installer.img`：拔电脑线插 NVMe 硬盘盒后自动弹出 `外置 USB 安装` 主按钮（单测全过，空白盘原厂新机首测持续收集中） |
 
 ---
 
@@ -25,7 +33,7 @@
 
 1. **平板型号**：一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）或 OnePlus Pad 3（OPD2415），已解锁 Bootloader。
 2. **外置 USB-C NVMe 硬盘盒与 SSD**：
-   - 建议使用支持 **512 B 逻辑扇区**的 M.2 NVMe SSD（容量 **≥ 24 GiB**，日常推荐 ≥ 128 GiB）；
+   - 建议使用支持 **512 B 逻辑扇区**的 M.2 NVMe SSD（图形化 `install-external` 要求 **≥ 48 GiB**，本地源码 `system_disk.py` 最低 ≥ 24 GiB，日常推荐 ≥ 128 GiB）；
    - 硬盘盒建议选用支持**关闭桥接芯片自动休眠（Idle/Standby Sleep）**的常见主控（如 RTL9210B 类桥接芯片）并搭配稳定的 USB-C 数据线。避免使用会自行断链掉盘且不支持禁用的硬盘盒固件。
    - **重要**：连接至 USB-C 的外置盘在**全新写入**时会清空该外置盘全部数据，请提前备份外置盘资料。
 3. **电量与供电**：首次安装或执行 OTA 更新前建议保持平板电量 ≥ 30%，若使用扩展坞或外置盘功耗较高，建议优先确保连接可靠。
@@ -48,8 +56,8 @@
 
 1. 从本仓库 [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases) 下载 `installer.img`；
 2. 按上游 [`docs/INSTALL.md`](INSTALL.md#启动安装环境) 的步骤进入 `fastboot` 并临时启动 `installer.img`（`fastboot boot installer.img`）；
-3. 若使用已准备好的外置盘或通过本分支图形化外置模式安装，请在连接外置 NVMe 后按触控界面提示完成确认；
-4. **切勿误选清空内置全部数据的布局**，除非你确实希望同时重装内置 Android。
+3. 进入触控欢迎页后，**拔掉电脑数据线并插上外置 USB-C NVMe 硬盘盒**；安装环境会自动退出 gadget 切回 Host 模式，并在约 1.5–2 秒内自动刷新显示 **`外置 USB 安装`** 主按钮（若暂未出现请等待硬盘盒完成枚举）；
+4. 点击 **`外置 USB 安装`** 并核对确认页提示：已有 `macos_esp` + `macos_nvram` 的平板仅清空外置盘并保留内置 Android 数据；纯原厂新机（无 `macos_esp`）会同时列出清空一次 Android 数据；**切勿误选右侧 `开始`（内置 UFS 全新安装）**。
 
 ---
 
