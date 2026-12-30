@@ -31,6 +31,7 @@ HOST = '/run/installer-host'
 STEPS = {
     'install': ('check', 'partition', 'download', 'assemble', 'boot'),
     'reinstall-macos': ('check', 'partition', 'download', 'assemble', 'boot'),
+    'install-external': ('check', 'partition', 'download', 'assemble', 'boot'),
     'update': ('check', 'download', 'boot'),
     'new-macos': ('check', 'download', 'assemble', 'boot'),   # an update whose macOS is not the installed one
     'update-installer': ('check', 'download'),
@@ -430,6 +431,13 @@ class Server(tablet.Events):
             erase = ['android_data'] + [f'{s}_data' for s in ('linux', 'macos') if s in had]
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
+        elif self.mode == 'install-external' or (self.mode == 'reinstall-macos' and probe.external_macos is not None):
+            has_esp = any(p.name == 'macos_esp' for p in probe.table.parts) and any(
+                p.name == 'macos_nvram' for p in probe.table.parts)
+            erase = ['external_disk'] if has_esp else ['external_disk', 'android_data']
+            keep = ([k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
+                     if s in had] if has_esp else ['android_system'])
+            table = None
         elif self.mode == 'reinstall-macos':
             erase = ['macos_data']
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
@@ -610,8 +618,13 @@ class Server(tablet.Events):
             self.change = self.target_release = None
             self.account = {}
             self.layout, self.sizes = None, {}
-            if self.mode in ('install', 'reinstall-macos'):
+            if self.mode == 'install' or (self.mode == 'reinstall-macos' and self.probe.external_macos is None):
                 self.send(self.layouts())
+            elif self.mode in ('install-external', 'reinstall-macos'):
+                has_linux = self.probe.existing in ('linux', 'linux-macos', 'linux-external-macos')
+                self.layout = self.probe.installed_layout() if self.mode == 'reinstall-macos' else (
+                    'android-linux-macos' if has_linux else 'android-macos')
+                self.send(dict(screen='account', error=None))
             elif self.mode == 'update':
                 self.change = self.probe.new_macos()
                 self.layout = self.probe.installed_layout()
