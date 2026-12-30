@@ -521,5 +521,15 @@ class ExternalOtaTests(unittest.TestCase):
             finally:
                 __import__('os').close(fd)
 
+    def test_installer_forces_bot_for_rtl9210(self):
+        root = Path(__file__).resolve().parents[2]
+        init_text = (root / 'boot/installer/init').read_text(encoding='utf-8')
+        build_text = (root / 'tools/installer-build').read_text(encoding='utf-8')
+        self.assertIn('usb-storage.quirks=0bda:9210:u', build_text)
+        self.assertIn('0bda:9210:u', init_text)
+        self.assertLess(init_text.index('usb_quirks='), init_text.index('insmod /lib/modules/uas.ko'))
+        self.assertIn('stabilize_usb_storage', init_text)
+
+
 if __name__ == '__main__':
     unittest.main()
