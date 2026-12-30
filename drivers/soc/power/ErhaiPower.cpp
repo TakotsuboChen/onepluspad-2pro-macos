@@ -51,6 +51,11 @@ static uint64_t chargeState;
 static bool inputSuspend;
 static bool pdStop;
 static bool refreshNow;
+static bool sleepVbusPending;
+static bool sleepVbusCutReq;
+static uint32_t sleepVbusSeq, sleepVbusDone;
+static int sleepVbusResult;
+static int sleepVbusWait;
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
@@ -645,6 +650,7 @@ static void telemetry(uint64_t clock) {
     d->setObject("UCSIQuarantined", session.contract.quarantined ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGRequest", otg.requested() ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGVbus", otg.powered ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("OTGSleepCut", otg.sleepCut ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("InputSuspendRequested", __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("InputSuspended", m.supply.suspended ? kOSBooleanTrue : kOSBooleanFalse);
     runtime.service->setProperty("ChargeModel", d);
@@ -683,9 +689,42 @@ static void publishOtg() {
     lines->release();
 }
 // The firmware's VBUS commands, ahead of charge(): each write goes out as soon as the request in flight is answered.
+static void finishSleepVbus(int rc) {
+    IOLockLock(runtime.lock);
+    if (sleepVbusPending) {
+        sleepVbusResult = rc;
+        sleepVbusPending = false;
+        sleepVbusDone = sleepVbusSeq;
+        IOLockWakeup(runtime.lock, &sleepVbusWait, true);
+    }
+    IOLockUnlock(runtime.lock);
+}
 static void supplyPort(uint64_t now) {
     PbmState &b = session.battery;
-    if (otg.inFlight && b.last_set_done != session.setDone && b.last_set.tag == kOtgTag) otg.answered(b.last_set_result, now);
+    if (otg.inFlight && b.last_set_done != session.setDone && b.last_set.tag == kOtgTag) {
+        const OtgSource::Step doneStep = otg.inFlight;
+        const int32_t res = b.last_set_result;
+        otg.answered(res, now);
+        IOLockLock(runtime.lock);
+        const bool pending = sleepVbusPending;
+        const bool wantOff = sleepVbusCutReq;
+        IOLockUnlock(runtime.lock);
+        if (pending && (res != 0 ? (wantOff ? doneStep == OtgSource::Off : (doneStep == OtgSource::On || doneStep == OtgSource::ApEnable || doneStep == OtgSource::Switch))
+                                 : (wantOff ? doneStep == OtgSource::Off : doneStep == OtgSource::On))) {
+            finishSleepVbus(res != 0 ? -5 : 0);
+        }
+    }
+    IOLockLock(runtime.lock);
+    const bool vbusUrgent = sleepVbusPending;
+    const bool vbusCutNow = sleepVbusCutReq;
+    IOLockUnlock(runtime.lock);
+    if (vbusUrgent && !vbusCutNow) {
+        const Facts f = facts(now);
+        if (f.usb.known && f.usb.online) {
+            otg.cancelWakeRestore();
+            finishSleepVbus(-19);  // ENODEV: external charger connected during sleep
+        }
+    }
     const PumpRoute &r = session.model.supply.pump;
     const OtgSource::Step step = otg.due(!r.open && !r.closing, now);
     if (step && !pagani_bm_set(&b, PBM_OP_USB_SET, OtgSource::property(step), otg.value(step), kOtgTag)) otg.sent(step, now);
@@ -763,7 +802,7 @@ static void pump(uint64_t now) {
     IOLockUnlock(runtime.lock);
     if (s.notified && s.refreshed + notifiedPeriodMs < s.refresh) s.refresh = s.refreshed + notifiedPeriodMs;
     s.notified = false;
-    if (recheck) s.refresh = 0;
+    if (recheck) { s.refresh = 0; s.decideAfter = b.cycles_done; }
     if (__atomic_exchange_n(&portOwner.done, false, __ATOMIC_ACQ_REL)) s.port.acknowledge(0);
     if (s.port.next(now, bytes) && sm8750_adsp_send(runtime.channel, bytes, UsbcPan::kRequestBytes)) s.port.unsent();
     if (s.subscribe) {
@@ -1002,6 +1041,7 @@ static void worker(void *, wait_result_t) {
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
             // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
+            if (sleepVbusPending) delay = 20;
             if (session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
@@ -1089,6 +1129,34 @@ static bool start(IOService *service) {
         IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
     return true;
 }
+}
+
+// Cut or restore the 5 V OTG boost across external-root s2idle (USB_OTG_VBUS_ENABLE {0x33, 24}).
+// Returns 0 when confirmed, -19 (ENODEV) if no channel or external source attached, -5 (EIO) if refused, -60 (ETIMEDOUT).
+extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
+    IOLock *lock = __atomic_load_n(&erhaipower::snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return -19;
+    IOLockLock(lock);
+    if (!erhaipower::runtime.up || !erhaipower::runtime.channel) {
+        IOLockUnlock(lock);
+        return -19;
+    }
+    erhaipower::otg.requestSleepCut(cut);
+    erhaipower::sleepVbusCutReq = cut;
+    erhaipower::sleepVbusPending = true;
+    erhaipower::sleepVbusResult = -60;
+    const uint32_t seq = ++erhaipower::sleepVbusSeq;
+    erhaipower::refreshNow = true;
+    erhaipower::signal();
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    while (erhaipower::sleepVbusDone != seq &&
+           IOLockSleepDeadline(lock, &erhaipower::sleepVbusWait, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+    }
+    const int rc = erhaipower::sleepVbusDone == seq ? erhaipower::sleepVbusResult : -60;
+    if (erhaipower::sleepVbusDone != seq) erhaipower::sleepVbusPending = false;
+    IOLockUnlock(lock);
+    return rc;
 }
 
 extern "C" uint64_t erhai_power_charge_state(void) {
