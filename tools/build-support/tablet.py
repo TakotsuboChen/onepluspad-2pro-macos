@@ -748,8 +748,8 @@ def assemble_external(device, layout, recipe, downloads, progress=None, *, out=N
     """Assemble the raw 512 B dual-APFS system disk directly onto an external USB-C NVMe whole disk."""
     began = time.monotonic()
     out, downloads = _out(out), Path(downloads)
-    info = system_disk.verify_external_target(device, expected_disk_guid=expected_disk_guid)
-    target_bytes = info['size_bytes']
+    info = system_disk.verify_external_target(device, expected_disk_guid=expected_disk_guid, allow_non_gpt=True)
+    target_bytes = info['bytes']
     logical = (target_bytes // MIB) * MIB
     workspace = min(WORKSPACE, logical - SCRATCH) // PAGE * PAGE
     if workspace < system_disk.MIN_DISK_BYTES:

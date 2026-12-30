@@ -842,7 +842,7 @@ def _inspect_existing_disk(fd, total_bytes):
     return None, None
 
 
-def _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path):
+def _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path, allow_non_gpt=False):
     """Validate an already-opened block device descriptor and return its metadata dict."""
     st = os.fstat(fd)
     if not stat.S_ISBLK(st.st_mode):
@@ -883,7 +883,7 @@ def _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path,
     if swapped:
         raise ValueError(f'{target}: refusing disk with active swap ({swapped})')
     existing_guid, other_sig = _inspect_existing_disk(fd, total_bytes)
-    if other_sig is not None:
+    if other_sig is not None and not allow_non_gpt:
         raise ValueError(f'{target}: refusing non-GPT populated disk ({other_sig}); clear it explicitly first')
     if expected_disk_guid is not None:
         want = str(uuid.UUID(expected_disk_guid)).upper()
@@ -904,12 +904,12 @@ def _require_block_path(device):
 
 
 def verify_external_target(device, expected_disk_guid=None, sysfs_root='/sys', mounts_path='/proc/mounts',
-                           swaps_path='/proc/swaps'):
+                           swaps_path='/proc/swaps', allow_non_gpt=False):
     """Validate that DEVICE resolves to an unmounted, unheld, whole-disk 512 B USB target."""
     target = _require_block_path(device)
     fd = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     try:
-        return _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path)
+        return _validate_target_fd(fd, target, expected_disk_guid, sysfs_root, mounts_path, swaps_path, allow_non_gpt=allow_non_gpt)
     finally:
         os.close(fd)
 

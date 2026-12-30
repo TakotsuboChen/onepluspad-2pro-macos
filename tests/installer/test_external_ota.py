@@ -464,5 +464,62 @@ class ExternalOtaTests(unittest.TestCase):
         self.assertEqual(msg['keep'], ['android_data', 'android_system'])
         self.assertEqual(msg['sizes'], [['android', 200], ['macos', 240]])
 
+    def test_assemble_external_uses_bytes_key_and_allows_non_gpt(self):
+        import contextlib, runpy
+        bs_tablet = runpy.run_path(str(REPO / 'tools/build-support/tablet.py'))
+        target_bytes = 256 * (1 << 30) + 512 * 13  # non-MiB aligned 512 B disk
+        seen_verify = []
+        seen_gpt = []
+        def fake_verify(device, expected_disk_guid=None, allow_non_gpt=False):
+            seen_verify.append((device, expected_disk_guid, allow_non_gpt))
+            return {'device': device, 'bytes': target_bytes, 'sector_bytes': 512, 'existing_gpt_guid': None}
+        fake_steps = mock.Mock(total=100)
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            esp = td / 'esp'
+            (esp / 'EFI/DARWIN/scan').mkdir(parents=True)
+            with mock.patch.object(bs_tablet['system_disk'], 'verify_external_target', side_effect=fake_verify),                  mock.patch.object(bs_tablet['system_disk'], 'finish', return_value={0}),                  mock.patch.object(bs_tablet['system_disk'], 'volumes', return_value={'main': {'volumes': []}}),                  mock.patch.object(bs_tablet['build_volumes'], 'check'),                  mock.patch.dict(bs_tablet['assemble_external'].__globals__, {
+                     'zero': lambda *_a: 'unmap',
+                     'loop': lambda *_a: '/dev/loop99',
+                     'detach': lambda *_a: None,
+                     'scratch_filesystem': lambda *_a: contextlib.nullcontext('new'),
+                     'macos_build': lambda: '26C91',
+                     'make_system': lambda *_a, **_kw: ({}, esp, {'stage0': td / 's0'}, {'version': '1.1.0'}, fake_steps),
+                     '_write_raw_gpt_size': lambda dev, tb, lg: seen_gpt.append((dev, tb, lg)),
+                 }),                  mock.patch('subprocess.run'):
+                res = bs_tablet['assemble_external']('/dev/sdg', 'android-macos', td / 'r.toml', td / 'dl', out=td / 'out')
+            self.assertEqual(seen_verify, [('/dev/sdg', None, True)])
+            self.assertEqual(res['stats']['target_bytes'], target_bytes)
+            self.assertEqual(res['stats']['logical'], (target_bytes // (1 << 20)) * (1 << 20))
+            self.assertEqual(seen_gpt, [('/dev/sdg', target_bytes, res['stats']['logical'])])
+            self.assertTrue((esp / 'EFI/DARWIN/scan/disk.json').is_file())
+
+    def test_verify_external_target_allow_non_gpt_flag(self):
+        import system_disk
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / 'exfat.img'
+            # Minimal MBR + exFAT boot sector signature
+            buf = bytearray(4096)
+            buf[3:11] = b'EXFAT   '
+            buf[510:512] = b'\x55\xaa'
+            img.write_bytes(buf)
+            fd = __import__('os').open(img, __import__('os').O_RDONLY)
+            try:
+                fake_st = mock.Mock(st_mode=0o060660, st_rdev=__import__('os').makedev(8, 96))
+                sys_block = Path(tmp) / 'sys/class/block/sdg'
+                (sys_block / 'queue').mkdir(parents=True)
+                (sys_block / 'dev').write_text('8:96\n')
+                (sys_block / 'ro').write_text('0\n')
+                (sys_block / 'queue/logical_block_size').write_text('512\n')
+                (sys_block / 'size').write_text(str((64 * (1 << 30)) // 512) + '\n')
+                with mock.patch('os.fstat', return_value=fake_st),                      mock.patch.object(system_disk, '_is_usb_block_device', return_value=True),                      mock.patch.object(system_disk, '_holders_present', return_value=None),                      mock.patch.object(system_disk, '_mounted_on_disk', return_value=None),                      mock.patch.object(system_disk, '_swap_on_disk', return_value=None),                      mock.patch.object(system_disk, '_inspect_existing_disk', return_value=(None, 'exFAT')):
+                    with self.assertRaisesRegex(ValueError, 'refusing non-GPT'):
+                        system_disk._validate_target_fd(fd, Path('/dev/sdg'), None, str(Path(tmp) / 'sys'), '/proc/mounts', '/proc/swaps')
+                    info = system_disk._validate_target_fd(fd, Path('/dev/sdg'), None, str(Path(tmp) / 'sys'), '/proc/mounts', '/proc/swaps', allow_non_gpt=True)
+                    self.assertEqual(info['bytes'], 64 * (1 << 30))
+                    self.assertIsNone(info['existing_gpt_guid'])
+            finally:
+                __import__('os').close(fd)
+
 if __name__ == '__main__':
     unittest.main()
