@@ -989,8 +989,11 @@ class TabletInstaller(main.Installer):
         """Read (xid, {slot: (role, uuid)}) directly from the main APFS partition on external USB-C NVMe."""
         tools = system_disk.volume_tools()
         disk = system_disk.PlainDisk(self.path(self.external_macos['device']), 0)
-        txn = tools.Transaction(disk)
-        return txn.old_xid, system_disk.volumes_of(txn, tools)
+        try:
+            txn = tools.Transaction(system_disk.DiskWindow(disk, 0))
+            return txn.old_xid, system_disk.volumes_of(txn, tools)
+        finally:
+            disk.handle.close()
 
     def macos_change(self, version):
         """The free pieces assemble_beside() works in, and what the interface shows of a change from VERSION's macOS."""
