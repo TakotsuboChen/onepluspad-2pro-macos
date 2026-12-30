@@ -199,5 +199,31 @@ class ExternalOtaTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
 
+    def test_external_system_view_uses_disk_window(self):
+        import system_disk
+        dummy = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+        dummy.external_macos = dict(device='/dev/sdg2')
+        dummy.channel = mock.Mock()
+        seen = {}
+        class FakeTxn:
+            def __init__(self, source):
+                seen['has_read'] = callable(getattr(source, 'read', None))
+                seen['data'] = source.read([0])[0]
+                self.old_xid = 42
+        fake_tools = mock.Mock(Transaction=FakeTxn)
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b'NXSB' + bytes(system_disk.PAGE - 4))
+            img = Path(tf.name)
+        try:
+            dummy.channel.path.return_value = img
+            with mock.patch.object(system_disk, 'volume_tools', return_value=fake_tools), \
+                 mock.patch.object(system_disk, 'volumes_of', return_value={0: (1, 'AA')}):
+                xid, vols = dummy.external_system_view()
+            self.assertTrue(seen['has_read'])
+            self.assertEqual(seen['data'][:4], b'NXSB')
+            self.assertEqual((xid, vols), (42, {0: (1, 'AA')}))
+        finally:
+            img.unlink(missing_ok=True)
+
 if __name__ == '__main__':
     unittest.main()
