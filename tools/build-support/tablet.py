@@ -440,7 +440,7 @@ def base_collection(kernelcache, output):
                    check=True, stdout=subprocess.DEVNULL)
 
 
-EXTERNAL_BOOT_ARGS = ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=25')
+EXTERNAL_BOOT_ARGS = ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=45')
 
 
 def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination, product,

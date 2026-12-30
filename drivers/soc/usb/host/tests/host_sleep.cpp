@@ -583,6 +583,20 @@ int main()
     CHECK(!vbusWakeCanRetry(3, 0, kVbusWakeRetryBudgetMs, "the controller does not run"));
     CHECK(!vbusWakeCanRetry(1, 0, kVbusWakeRetryBudgetMs, "VBUS restore failed"));
     CHECK(vbusWakeBackoffMs(1) == 500u && vbusWakeBackoffMs(2) == 1000u);
+    CHECK(vbusWakeTotalBudgetMs(0) == kVbusWakeRetryBudgetMs);
+    CHECK(vbusWakeTotalBudgetMs(25) == 19000u);
+    CHECK(vbusWakeTotalBudgetMs(45) == 39000u);
+    CHECK(vbusWakeTotalBudgetMs(5) == 1000u);
+    CHECK(vbusWakePmPreWaitMs(0) == 1500u);
+    CHECK(vbusWakePmPreWaitMs(25) == kVbusWakePmSettleMs);
+    CHECK(vbusWakePmPreWaitMs(45) == 1500u);
+    CHECK(vbusWakePmHoldDeadline(1000, 40000, 45) == 34000u);
+    CHECK(vbusWakePmHoldDeadline(1000, 20000, 25) == 14000u);
+    CHECK(vbusWakePmHoldDeadline(35000, 38000, 45) == 35000u);
+    CHECK(vbusWakeShouldHoldForPm(1, 0, 10000, 34000));
+    CHECK(!vbusWakeShouldHoldForPm(2, 0, 10000, 34000));
+    CHECK(!vbusWakeShouldHoldForPm(1, 3, 10000, 34000));
+    CHECK(!vbusWakeShouldHoldForPm(1, 0, 34000, 34000));
   }
 
   if (failures) {

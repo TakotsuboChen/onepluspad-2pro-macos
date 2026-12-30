@@ -369,7 +369,7 @@ class ExternalOtaTests(unittest.TestCase):
     def test_external_boot_args_passed_only_for_external(self):
         import contextlib, runpy
         bs_tablet = runpy.run_path(str(REPO / 'tools/build-support/tablet.py'))
-        self.assertEqual(bs_tablet['EXTERNAL_BOOT_ARGS'], ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=25'))
+        self.assertEqual(bs_tablet['EXTERNAL_BOOT_ARGS'], ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=45'))
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             esp_root = td / 'esp'

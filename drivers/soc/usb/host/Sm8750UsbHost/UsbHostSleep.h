@@ -200,6 +200,38 @@ inline uint32_t vbusWakeBackoffMs(uint32_t triesDone)
   return triesDone <= 1u ? 500u : 1000u;
 }
 
+// Watchdog-aware bounds: when erhai-usb-sleep-wd=45 is set, hold Sm8750XhciHost alive past
+// IOPMrootDomain's 30 s ack timeout instead of tearing it down repeatedly while pm=1.
+constexpr uint32_t kVbusWakePmPreWaitLongMs = 1500u;
+constexpr uint32_t kVbusWakePmHoldMaxMs = 33000u;
+constexpr uint32_t kVbusWakeWdMarginMs = 6000u;
+
+inline uint32_t vbusWakeTotalBudgetMs(uint32_t wdSec)
+{
+  if (wdSec == 0u) return kVbusWakeRetryBudgetMs;
+  return wdSec > 7u ? wdSec * 1000u - kVbusWakeWdMarginMs : 1000u;
+}
+
+inline uint32_t vbusWakePmPreWaitMs(uint32_t wdSec)
+{
+  return (wdSec == 0u || wdSec >= 35u) ? kVbusWakePmPreWaitLongMs : kVbusWakePmSettleMs;
+}
+
+inline uint64_t vbusWakePmHoldDeadline(uint64_t waitStartMs, uint64_t wakeDeadlineMs, uint32_t wdSec)
+{
+  if (wakeDeadlineMs <= waitStartMs + kVbusWakeMinTryMs) return waitStartMs;
+  const uint64_t budgetCap = wakeDeadlineMs - kVbusWakeMinTryMs;
+  const uint64_t wdHold = (wdSec == 0u || wdSec >= 40u) ? kVbusWakePmHoldMaxMs
+                        : (wdSec > 12u ? uint64_t(wdSec - 12u) * 1000u : 0u);
+  const uint64_t byWd = waitStartMs + wdHold;
+  return byWd < budgetCap ? byWd : budgetCap;
+}
+
+inline bool vbusWakeShouldHoldForPm(uint8_t pmStage, uint32_t xhciPwr, uint64_t nowMs, uint64_t holdEndMs)
+{
+  return pmStage == 1u && xhciPwr == 0u && nowMs < holdEndMs;
+}
+
 struct HostSleepOffResult {
   bool u3Ok = false;
   bool halted = false;
