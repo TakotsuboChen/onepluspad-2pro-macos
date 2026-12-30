@@ -252,6 +252,7 @@ class Sm8750UsbHostNub : public IOService {
   IOReturn unregisterInterrupt(int source) override;
   IOReturn enableInterrupt(int source) override;
   IOReturn disableInterrupt(int source) override;
+  void joinPMtree(IOService *driver) override;
 };
 OSDefineMetaClassAndStructors(Sm8750UsbHostNub, IOService)
 
@@ -883,6 +884,45 @@ bool keepXhciPmMode()
   return keepXhciOnVbusSleep(present, v);
 }
 
+// Verify whether svc has a direct IOPowerPlane edge from IOPMrootDomain.
+// IOService::setParentInfo() ORs parent power flags across all parents; a direct root edge
+// would wake Sm8750XhciHost before Sm8750UsbHost restores GCC clocks and VBUS.
+bool hasRootPowerParent(IOService *svc)
+{
+  IOPMrootDomain *root = IOService::getPMRootDomain();
+  if (!svc || !root) return false;
+  OSIterator *it = svc->getParentIterator(gIOPowerPlane);
+  if (!it) return false;
+  bool found = false;
+  while (OSObject *o = it->getNextObject()) {
+    IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+    if (!e) continue;
+    IORegistryEntry *parent = e->getParentEntry(gIOPowerPlane);
+    if (e == root || parent == root) {
+      found = true;
+      break;
+    }
+  }
+  it->release();
+  return found;
+}
+
+void Sm8750UsbHostNub::joinPMtree(IOService *driver)
+{
+  if (driver && gUsbHostSelf && keepXhciPmMode()) {
+    const IOReturn rc = gUsbHostSelf->addPowerChild(driver);
+    note("nub: joinPMtree(%s) -> Sm8750UsbHost (addPowerChild %#x)",
+         driver->getMetaClass()->getClassName(), rc);
+    if (rc == kIOReturnSuccess) {
+      gLive.powerChildAdded = true;
+      return;
+    }
+  }
+  note("nub: joinPMtree(%s) -> default platform tree",
+       driver ? driver->getMetaClass()->getClassName() : "?");
+  IOService::joinPMtree(driver);
+}
+
 // Snapshot direct IOPMrootDomain power children still below MaxPowerState (public IOKit only).
 // Double-buffered so gSleepWdCall can embed the snapshot in wd2 with zero locks or allocations.
 void snapshotRootPmBlockers(IOService *self, const char *tag, uint64_t pmAgeMs, bool publish)
@@ -1053,6 +1093,7 @@ const char *liveUp(LiveHost &h, int orientation, uint32_t readyWaitMs = 5000, IO
   }
   __atomic_store_n(&gLastUsb3, h.usb3 ? 1u : 0u, __ATOMIC_RELEASE);
   if (failure) {
+    h.powerChildAdded = false;
     liveBack(h);
     return failure;
   }
@@ -1115,10 +1156,18 @@ Start hostStart(IOService *self, int vbus, int orientation)
       // Legacy opt-out (erhai-usb-keep-xhci-pm=0): liveDown() tears down AppleUSBXHCI before cutting 5 V.
       gLive.powerChildAdded = false;
     } else if (gAppleXhci) {
-      const IOReturn pm = self->addPowerChild(gAppleXhci);
-      gLive.powerChildAdded = pm == kIOReturnSuccess;
-      if (gLive.powerChildAdded) note("power: addPowerChild(Sm8750XhciHost) ok (keep-xhci=%u)", keepXhciPm ? 1u : 0u);
-      else note("power: addPowerChild(Sm8750XhciHost) failed (%#x); wake will cold-reset", pm);
+      if (!gLive.powerChildAdded) {
+        const IOReturn pm = self->addPowerChild(gAppleXhci);
+        gLive.powerChildAdded = pm == kIOReturnSuccess;
+        if (gLive.powerChildAdded) note("power: addPowerChild(Sm8750XhciHost) ok (fallback, keep-xhci=%u)", keepXhciPm ? 1u : 0u);
+        else note("power: addPowerChild(Sm8750XhciHost) failed (%#x); wake will cold-reset", pm);
+      } else {
+        note("power: Sm8750XhciHost joined Sm8750UsbHost via nub::joinPMtree (keep-xhci=%u)", keepXhciPm ? 1u : 0u);
+      }
+      if (vbusSleepMode() && keepXhciPm && gLive.powerChildAdded && hasRootPowerParent(gAppleXhci)) {
+        note("power: Sm8750XhciHost STILL has direct IOPMrootDomain parent; disabling keep-xhci safely");
+        gLive.powerChildAdded = false;
+      }
     }
     return Start::host;
   }
@@ -1412,7 +1461,7 @@ void portThread(IOService *self)
         } else {
           const int curOri = usb3Orientation(pins);
           if (curOri >= 0) gLive.savedOrientation = curOri;
-          const bool keepXhci = keepXhciPmMode() && gLive.powerChildAdded && gAppleXhci && gNub;
+          const bool keepXhci = keepXhciPmMode() && gLive.powerChildAdded && gAppleXhci && gNub && !hasRootPowerParent(gAppleXhci);
           gLive.vbusCutSuspended = true;
           gLive.keepXhciSuspended = keepXhci;
           if (keepXhci) {
