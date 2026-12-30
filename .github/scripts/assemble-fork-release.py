@@ -210,7 +210,7 @@ def main():
     (dist / 'PREBUILT-SHA256SUMS').write_text(sums_lines)
 
     prefetch_installer_ui_pins(inputs)
-    env = dict(os.environ, GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.version', GIT_CONFIG_VALUE_0='HTTP/1.1')
+    env = dict(os.environ, ERHAI_PULL_IMAGE='1', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.version', GIT_CONFIG_VALUE_0='HTTP/1.1')
     inst_out = work / 'ram-installer'
     subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs,
                     '--output', inst_out, '--prebuilt-sums', dist / 'PREBUILT-SHA256SUMS'], check=True, env=env)
