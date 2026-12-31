@@ -9,7 +9,7 @@
 
 ## 为什么要做这个分支 & 存储占用
 
-- **背景与初衷**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动（避免同时维护两套安装与恢复路径）。本软分叉在不改动上游 `main`/`dev` 镜像分支的前提下，让不想牺牲平板内置 UFS 空间的用户把 macOS 完整装到外置 USB-C NVMe 盘上，方便扩容或更换硬盘，并叠加 VBUS 断电 `s2idle` 低功耗休眠（实测整夜 `9h48m` 仅掉 `1%`，约 `0.10%/h`）。
+- **背景与初衷**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动。本分支在不改动上游 `main` 和 `dev` 镜像的前提下，把 macOS 装到外置 USB-C NVMe 盘上，省下平板内置 UFS 空间，并加上断电休眠，整夜 9h48m 掉电 `1%`。
 - **内置 UFS 占用（合计仅 `1.01 GiB`）**：无内置 `macos` 分区，仅创建 **`1 GiB` `macos_esp`**（实机已用约 `613 MB` / 剩余 `409 MB`，含 `BOOT.BIN`、`BOOT.PREV.BIN`、原厂备份与在线安装环境）+ **`8 MiB` `macos_nvram`**。
 - **外置 NVMe 占用**：使用**整盘**（图形化 `install-external` 要求 ≥ 48 GiB，本地源码 `system_disk.py` 最低 ≥ 24 GiB，推荐 ≥ 128 GiB）；macOS 系统卷实测约占 **`13 GiB`**（`237.5 GiB` 盘上剩余约 `198 GiB+` 可用）。
 

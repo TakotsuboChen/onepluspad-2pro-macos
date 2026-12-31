@@ -2,7 +2,7 @@
 > [!IMPORTANT]
 > # onepluspad-2pro-macos-ext
 >
-> An extended branch based on [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos). It currently supports booting native macOS from an external USB-C NVMe SSD with VBUS-cut sleep, and leaves room for further extensions. Internal Android data is kept when `macos_esp` already exists; stock tablets wipe Android data once to create the boot partitions.
+> A personal fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos). It currently adds external USB-C NVMe booting and VBUS-cut sleep. Internal Android data is kept when `macos_esp` already exists; stock tablets wipe Android data once to create the boot partitions.
 >
 > [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 >
