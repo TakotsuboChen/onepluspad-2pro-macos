@@ -188,18 +188,45 @@ class ExternalOtaTests(unittest.TestCase):
                 self.assertEqual(struct.unpack_from('<I', mbr, 458)[0], target // sector - 1)
                 hdr = f.read(sector)
                 hsize, hcrc = struct.unpack_from('<II', hdr, 12)
-                backup_lba = struct.unpack_from('<Q', hdr, 32)[0]
-                self.assertEqual(backup_lba, target // sector - 1)
+                my_lba, backup_lba, first_usable, last_usable = struct.unpack_from('<QQQQ', hdr, 24)
+                entry_lba = struct.unpack_from('<Q', hdr, 72)[0]
+                num_entries, entry_size = struct.unpack_from('<II', hdr, 80)
+                table_sectors = (num_entries * entry_size + sector - 1) // sector
+                target_sectors = target // sector
+                expected_backup_entry = target_sectors - 1 - table_sectors
+                expected_last_usable = expected_backup_entry - 1
+                self.assertEqual(my_lba, 1)
+                self.assertEqual(backup_lba, target_sectors - 1)
+                self.assertEqual(first_usable, 34)
+                self.assertEqual(last_usable, expected_last_usable)
+                self.assertEqual(entry_lba, 2)
                 chk = bytearray(hdr[:hsize]); chk[16:20] = bytes(4)
                 self.assertEqual(zlib.crc32(chk) & 0xFFFFFFFF, hcrc)
                 f.seek(backup_lba * sector)
                 bhdr = f.read(sector)
                 self.assertEqual(bhdr[:8], b'EFI PART')
+                b_my, b_alt, b_first, b_last = struct.unpack_from('<QQQQ', bhdr, 24)
+                b_entry_lba = struct.unpack_from('<Q', bhdr, 72)[0]
+                self.assertEqual(b_my, target_sectors - 1)
+                self.assertEqual(b_alt, 1)
+                self.assertEqual(b_first, 34)
+                self.assertEqual(b_last, expected_last_usable)
+                self.assertEqual(b_entry_lba, expected_backup_entry)
                 bchk = bytearray(bhdr[:hsize]); bchk[16:20] = bytes(4)
                 self.assertEqual(zlib.crc32(bchk) & 0xFFFFFFFF, struct.unpack_from('<I', bhdr, 16)[0])
             self.assertIsNotNone(tablet.read_gpt_guid(path))
         finally:
             path.unlink(missing_ok=True)
+
+    def test_progress_resets_rate_history_when_subphase_restarts(self):
+        prog = setup_server.Progress(('check', 'partition', 'download', 'assemble', 'boot'), {'download': 100})
+        prog.update('download', 40 * (1 << 30), 40 * (1 << 30))
+        prog.samples['download'] = [(0.0, 0), (1.0, 40 * (1 << 30))]
+        prog.started['download'] = (0.0, 0)
+        prog.update('download', 0, 1000)
+        self.assertEqual(len(prog.samples['download']), 1)
+        self.assertEqual(prog.done['download'], 0)
+        self.assertEqual(prog.total['download'], 1000)
 
     def test_external_system_view_uses_disk_window(self):
         import system_disk

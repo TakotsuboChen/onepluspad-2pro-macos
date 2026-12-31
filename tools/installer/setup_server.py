@@ -106,10 +106,16 @@ class Progress:
             return
         if self.state[name] == 'pending':
             self.activate(name)
+        prev_done = self.done[name]
         if total:
             self.total[name] = total
         self.done[name] = min(done, self.total[name])
         now = time.monotonic()
+        if self.done[name] < prev_done:
+            # A sub-phase (e.g. local BLKZEROOUT before real downloads) restarted the step counter; reset rate history.
+            self.started[name] = (now, self.done[name])
+            self.samples[name] = [self.started[name]]
+            return
         samples = self.samples[name]
         samples.append((now, self.done[name]))
         # The first sample kept is the count at the start of any window rate() can still ask for.
