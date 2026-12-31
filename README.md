@@ -16,7 +16,7 @@
 > | **更新体验** | `ErhaiStatus` → 启动菜单 → `installer.img` | 流程一致，更新源指向本仓库 Releases |
 >
 > - **完整说明**：**[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)**，包含硬件准备、安装更新、回滚与源码构建。
-> - **分支与发版**：`main` 和 `dev` 原样镜像上游；默认分支为 `external-usb-nvme`。日常使用请下载 Releases，后续版本采用 `vYY.MM.REV` 编号并开启不可变发布。提非外置启动 PR 请从 `origin/dev` 切出。
+> - **分支与发版**：`main` 和 `dev` 原样镜像上游；默认分支为 `external-usb-nvme`。日常使用请下载 Releases，后续版本采用 `vYY.M.REV` 编号并开启不可变发布。提非外置启动 PR 请从 `origin/dev` 切出。
 > - **贡献与反馈**：通用修复建议优先提交至上游；不在上游收录范围内的功能欢迎提 PR 至本仓库，本分支问题请反馈至[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)。
 
 ---

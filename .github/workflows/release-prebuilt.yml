@@ -28,7 +28,7 @@ on:
         required: true
         type: string
       version:
-        description: Target fork version without leading zeros (blank = auto CalVer YY.MM.REV)
+        description: Target fork version without leading zeros (blank = auto CalVer YY.M.REV)
         required: false
         type: string
         default: ''
@@ -238,7 +238,7 @@ jobs:
           NOTES=$(cat <<EOF
           基于上游 \`${UPSTREAM_TAG}\` 的预编译候选版，对应提交 \`${COMMIT}\`。
 
-          - 版本使用 \`vYY.MM.REV\`，独立于上游编号，兼容现有更新器。
+          - 版本使用 \`vYY.M.REV\`，独立于上游编号，兼容现有更新器。
           - 本仓库已启用不可变发布，发布后不能原地覆写资产；完成真机验证后请运行 \`promote-release.yml\` 转为正式版。
 
           ### SHA-256
@@ -251,7 +251,7 @@ jobs:
           gh release create "$TAG" "$RUNNER_TEMP"/dist/* \
             --draft \
             --target "$TARGET_SHA" \
-            --title "$TAG (based on upstream ${UPSTREAM_TAG})" \
+            --title "$TAG" \
             --notes "$NOTES"
           if [ "$MODE" = "prerelease" ]; then
             gh release edit "$TAG" --draft=false --prerelease

@@ -16,7 +16,7 @@
 > | **OTA updates** | `ErhaiStatus` → Boot Menu → `installer.img` | Same flow, pointed at this repository's Releases |
 >
 > - **Full guide**: **[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)** for hardware, install/OTA, rollback, and source builds.
-> - **Branches & releases**: `main` and `dev` mirror upstream verbatim; the default branch is `external-usb-nvme`. Use GitHub Releases for daily installs. Future releases use `vYY.MM.REV` with Immutable Releases enabled. Open non-external upstream PRs from `origin/dev`.
+> - **Branches & releases**: `main` and `dev` mirror upstream verbatim; the default branch is `external-usb-nvme`. Use GitHub Releases for daily installs. Future releases use `vYY.M.REV` with Immutable Releases enabled. Open non-external upstream PRs from `origin/dev`.
 > - **Contributing & issues**: General fixes should go upstream first. Changes outside upstream's scope are welcome here, and issues for this fork belong in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues).
 
 ---

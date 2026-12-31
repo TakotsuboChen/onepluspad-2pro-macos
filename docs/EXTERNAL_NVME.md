@@ -152,7 +152,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 1. **吞吐上限为 USB 3.2 Gen 1（5 Gbps）**：受控制器信号稳定性与上游 `force_gen1` 约束，顺序读写低于内置 UFS，日常桌面开发与网页浏览流畅。
 2. **硬盘盒兼容性**：若使用会强制进入私有深度休眠且无法唤醒的桥接固件，可能导致唤醒重枚举超时或拒绝重挂；RTL9210 桥接芯片已启用 `usb-storage.quirks=0bda:9210:u` 强制 BOT 模式以提升稳定性。
 3. **当前已验证自动 `Idle Sleep` 与连续多轮休眠**：零 panic / 零错误；仍建议跨不同硬盘盒主控持续回归反馈。
-4. **版本号规则（`vYY.MM.REV` + Immutable Releases）**：`ErhaiStatus` 与安装器仅接受纯净三段式 `vMAJOR.MINOR.PATCH` 且忽略 `prerelease`。自 `v1.1.0` 之后，本仓库切换为**独立无前导零 CalVer `vYY.MM.REV`**（如 `v26.12.1` → `v27.1.1`，避免与上游 `v1.x` 撞车并 100% 兼容现有三段式客户端），在 Release 标题与 `prebuilt-manifest.json` 中显式双标上游基线（`upstream_tag`）。历史 `v1.0.1` / `v1.1.0` 永久保留不删改；启用 GitHub **Immutable Releases** 后，新发布的 Tag 与资产不可覆写。
+4. **版本号规则（`vYY.M.REV` + Immutable Releases）**：`ErhaiStatus` 与安装器仅接受纯净三段式 `vMAJOR.MINOR.PATCH` 且忽略 `prerelease`。自 `v1.1.0` 之后，本仓库切换为**独立无前导零 CalVer `vYY.M.REV`**（如 `v26.12.1` → `v27.1.1`，避免与上游 `v1.x` 撞车并 100% 兼容现有三段式客户端），在 Release 正文首行与 `prebuilt-manifest.json` 中标注上游基线（`upstream_tag`）；预发布直接沿用纯净 `vYY.M.REV` Tag 与 GitHub `Pre-release` 徽章，验证通过后原地转正为 `Latest`（零重编）。历史 `v1.0.1` / `v1.1.0` 永久保留不删改；启用 GitHub **Immutable Releases** 后，新发布的 Tag 与资产不可覆写。
 
 ---
 
