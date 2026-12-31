@@ -332,9 +332,9 @@ jobs:
             NOTICE=$'> [!NOTE]\n> 待验收草稿，尚未公开发布。'
           fi
           NOTES=$(cat <<EOF
-          ${NOTICE}
-
           基于上游 \`${UPSTREAM_TAG}\`。
+
+          ${NOTICE}
 
           ### 变更摘要
 
