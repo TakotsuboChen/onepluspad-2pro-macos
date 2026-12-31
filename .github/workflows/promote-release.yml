@@ -47,7 +47,7 @@ jobs:
               raise SystemExit(f'Invalid CalVer/SemVer tag (no leading zeros): {tag!r}')
 
           raw = subprocess.check_output(
-              ['gh', 'release', 'view', tag, '--json', 'tagName,name,isDraft,isPrerelease,isLatest,targetCommitish,assets,body'],
+              ['gh', 'release', 'view', tag, '--json', 'tagName,name,isDraft,isPrerelease,targetCommitish,assets,body'],
               text=True,
           )
           rel = json.loads(raw)
