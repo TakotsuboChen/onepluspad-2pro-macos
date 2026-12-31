@@ -727,22 +727,18 @@ def _write_raw_gpt_size(device, target_bytes, logical):
         entry_lba = struct.unpack_from('<Q', hdr, 72)[0]
         num_entries, entry_size = struct.unpack_from('<II', hdr, 80)
         entries = os.pread(fd, num_entries * entry_size, entry_lba * sector)
+        first_usable = struct.unpack_from('<Q', hdr, 40)[0]
         table_sectors = (len(entries) + sector - 1) // sector
         backup_entry_lba = target_sectors - 1 - table_sectors
         backup_hdr_lba = target_sectors - 1
         last_usable = backup_entry_lba - 1
         entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-        struct.pack_into('<Q', hdr, 32, backup_hdr_lba)
-        struct.pack_into('<Q', hdr, 40, 34)
-        struct.pack_into('<Q', hdr, 48, last_usable)
+        struct.pack_into('<QQQ', hdr, 32, backup_hdr_lba, first_usable, last_usable)
         struct.pack_into('<I', hdr, 88, entries_crc)
         struct.pack_into('<I', hdr, 16, 0)
         struct.pack_into('<I', hdr, 16, zlib.crc32(hdr[:hsize]) & 0xFFFFFFFF)
         backup = bytearray(hdr)
-        struct.pack_into('<Q', backup, 24, backup_hdr_lba)
-        struct.pack_into('<Q', backup, 32, 1)
-        struct.pack_into('<Q', backup, 40, 34)
-        struct.pack_into('<Q', backup, 48, last_usable)
+        struct.pack_into('<QQQQ', backup, 24, backup_hdr_lba, 1, first_usable, last_usable)
         struct.pack_into('<Q', backup, 72, backup_entry_lba)
         struct.pack_into('<I', backup, 16, 0)
         struct.pack_into('<I', backup, 16, zlib.crc32(backup[:hsize]) & 0xFFFFFFFF)
