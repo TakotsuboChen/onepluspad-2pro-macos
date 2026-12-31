@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Fork ext checks
+
+on:
+  pull_request:
+    branches: [ext]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  ext-host-tests:
+    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-ext'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run external-NVMe, OTA, and power host tests
+        run: |
+          set -euo pipefail
+          OUT=$(mktemp -d)
+          trap 'rm -rf "$OUT"' EXIT
+          python3 tests/image/test_external_disk.py
+          python3 tests/installer/test_external_ota.py
+          python3 tests/installer/test_tablet.py
+          python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -I"$OUT" \
+            drivers/soc/usb/host/tests/host_sleep.cpp -o "$OUT/t_sleep"
+          "$OUT/t_sleep"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu -I"$OUT" \
+            drivers/soc/usb/host/Sm8750UsbHost/tests/xhcihost_host.cpp -o "$OUT/t_xhci"
+          "$OUT/t_xhci"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Idrivers/soc/usb/host/ErhaiUsbDiskProxy \
+            drivers/soc/usb/host/ErhaiUsbDiskProxy/tests/proxy_core_host.cpp -o "$OUT/t_proxy"
+          "$OUT/t_proxy"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/root_publication.cpp -o "$OUT/t_root"
+          "$OUT/t_root"
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -c drivers/soc/power/protocol/BatteryBattmgr.c -o "$OUT/battmgr.o"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Idrivers/soc/power -Idrivers/soc/power/protocol \
+            drivers/soc/power/tests/otg.cpp "$OUT/battmgr.o" -o "$OUT/t_otg"
+          "$OUT/t_otg"
+          test -f docs/EXTERNAL_NVME.md
+          grep -q "docs/EXTERNAL_NVME.md" README.md
+          grep -q "docs/EXTERNAL_NVME.md" README.en.md
+          test -f .github/workflows/sync-upstream.yml
+          test -f .github/workflows/release-prebuilt.yml

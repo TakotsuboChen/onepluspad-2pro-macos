@@ -159,6 +159,12 @@ jobs:
             c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
               -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/root_publication.cpp -o "$OUT/t_root"
             "$OUT/t_root"
+            cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -c drivers/soc/power/protocol/BatteryBattmgr.c -o "$OUT/battmgr.o"
+            c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Idrivers/soc/power -Idrivers/soc/power/protocol \
+              drivers/soc/power/tests/otg.cpp "$OUT/battmgr.o" -o "$OUT/t_otg"
+            "$OUT/t_otg"
           } 2>&1); then
             notify "rebase 成功但外置 NVMe / OTA 宿主单测失败" "$(echo "$out" | tail -n 80)" "$UPSTREAM_MAIN"
             exit 0
@@ -202,7 +208,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UP_TAG: ${{ needs.sync.outputs.upstream_tag }}
-          ISSUE_TITLE: '上游同步待处理 (Upstream sync needs attention)'
+          ISSUE_TITLE: '上游新版本草稿待验收 (Upstream draft ready for review)'
         run: |
           set -euo pipefail
           BODY=$(cat <<EOF
