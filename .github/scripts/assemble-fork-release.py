@@ -259,11 +259,12 @@ def main():
     dvers = build_mod['driver_versions']()
     comps = manifest.setdefault('components', {})
     report_path = kexts_dir / 'build-report.json'
-    if report_path.is_file():
-        erhai_commit = json.loads(report_path.read_text()).get('erhaistatus_commit')
-        if erhai_commit:
-            comps['utilities'] = hashlib.sha256(f"{comps.get('utilities', '')}+{erhai_commit}".encode()).hexdigest()
-            manifest['erhaistatus_ext_commit'] = erhai_commit
+    erhai_commit = os.environ.get('ERHAISTATUS_EXT_COMMIT') or (
+        json.loads(report_path.read_text()).get('erhaistatus_commit') if report_path.is_file() else None
+    )
+    if erhai_commit:
+        comps['utilities'] = hashlib.sha256(f"{comps.get('utilities', '')}+{erhai_commit}".encode()).hexdigest()
+        manifest['erhaistatus_ext_commit'] = erhai_commit
     drvs = comps.setdefault('drivers', {})
     for group in ('power', 'storage', 'usb'):
         if group in dvers:

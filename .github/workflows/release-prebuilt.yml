@@ -160,8 +160,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-erhaistatus:
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      ERHAISTATUS_EXT_COMMIT: c413b3fb2907e44ce908a06d306d1839172ea322
+      SIGNER_URL: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-macos-universal.tar.gz
+      SIGNER_SHA256: d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d
+    steps:
+      - name: Checkout ErhaiStatus-ext (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: TakotsuboChen/ErhaiStatus-ext
+          ref: c413b3fb2907e44ce908a06d306d1839172ea322
+          path: erhaistatus-ext
+      - name: Test, build, and sign ErhaiStatus-ext with Accessibility entitlement
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/erhaistatus-out"
+          curl -fsSL -o "$RUNNER_TEMP/tools/rcodesign.tar.gz" "$SIGNER_URL"
+          echo "$SIGNER_SHA256  $RUNNER_TEMP/tools/rcodesign.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/tools/rcodesign.tar.gz" -C "$RUNNER_TEMP/tools" --strip-components 1 '*/rcodesign'
+          export SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          export CC="$(xcrun -f clang)"
+          export LD="$(xcrun -f ld)"
+          export LIPO="$(xcrun -f lipo)"
+          export SIGNER="$RUNNER_TEMP/tools/rcodesign"
+          export ARCHS="arm64"
+          (cd erhaistatus-ext && tests/run)
+          python3 - <<'PY'
+          import os, plistlib
+          from pathlib import Path
+          p = Path(os.environ['RUNNER_TEMP']) / 'tools/ErhaiStatus.entitlements.plist'
+          p.write_bytes(plistlib.dumps({'com.apple.private.tcc.allow': ['kTCCServiceAccessibility']}))
+          PY
+          python3 erhaistatus-ext/build.py "$RUNNER_TEMP/erhaistatus-out" \
+            --entitlements "$RUNNER_TEMP/tools/ErhaiStatus.entitlements.plist"
+          rm -rf "$RUNNER_TEMP/erhaistatus-out/obj"
+          lipo -info "$RUNNER_TEMP/erhaistatus-out/ErhaiStatus.app/Contents/MacOS/ErhaiStatus"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erhaistatus-ext
+          path: ${{ runner.temp }}/erhaistatus-out/ErhaiStatus.app
+          if-no-files-found: error
+          retention-days: 7
+
   assemble-and-stage:
-    needs: [plan, build-kexts]
+    needs: [plan, build-kexts, build-erhaistatus]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -172,6 +218,10 @@ jobs:
         with:
           name: fork-kexts
           path: ${{ runner.temp }}/fork-kexts
+      - uses: actions/download-artifact@v4
+        with:
+          name: erhaistatus-ext
+          path: ${{ runner.temp }}/fork-kexts/erhaistatus/ErhaiStatus.app
       - name: Free runner disk space for installer-build
         run: |
           df -h
@@ -185,6 +235,7 @@ jobs:
       - name: Assemble and verify 7-asset release
         env:
           PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}
+          ERHAISTATUS_EXT_COMMIT: c413b3fb2907e44ce908a06d306d1839172ea322
         run: |
           python3 .github/scripts/assemble-fork-release.py \
             --upstream-tag "${{ inputs.upstream_tag }}" \

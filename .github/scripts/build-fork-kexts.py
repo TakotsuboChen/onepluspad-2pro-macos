@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
 import subprocess
@@ -34,8 +33,6 @@ IOSTORAGE_URL = 'https://github.com/apple-oss-distributions/IOStorageFamily.git'
 IOSTORAGE_COMMIT = 'cb6ed80c16eef46aa79277815d025b53bb029251'
 IOHID_URL = 'https://github.com/apple-oss-distributions/IOHIDFamily.git'
 IOHID_COMMIT = 'fc78745e5f004903c250572af7303ff64f8c9b81'
-ERHAISTATUS_URL = 'https://github.com/TakotsuboChen/ErhaiStatus-ext.git'
-ERHAISTATUS_COMMIT = 'c413b3fb2907e44ce908a06d306d1839172ea322'
 
 PINNED_FILES = [
     (
@@ -508,47 +505,6 @@ def compile_kext(out_root, prefix, name, sources, includes, defines, descriptor,
     (out_root / prefix / f'{name}.json').write_text(json.dumps(spec, indent=2) + '\n')
 
 
-def compile_erhaistatus(deps, out_root):
-    src = deps / 'ErhaiStatus-ext'
-    git_fetch_commit(src, ERHAISTATUS_URL, ERHAISTATUS_COMMIT)
-    run([sys.executable, src / 'tests/localization_test.py'])
-    sdk = os.environ.get('MACOS_SDK')
-    if not sdk:
-        raise SystemExit('MACOS_SDK is not set in build container')
-    stage = out_root / 'erhaistatus'
-    build_tmp = deps / 'erhaistatus-build'
-    shutil.rmtree(stage, ignore_errors=True)
-    shutil.rmtree(build_tmp, ignore_errors=True)
-    stage.mkdir(parents=True)
-    build_tmp.mkdir(parents=True)
-    entitlements = build_tmp / 'ErhaiStatus.entitlements.plist'
-    entitlements.write_bytes(plistlib.dumps({'com.apple.private.tcc.allow': ['kTCCServiceAccessibility']}))
-    env = dict(
-        os.environ,
-        SDK=sdk,
-        CC='/usr/lib/ccache/clang',
-        LD='/opt/apple-toolchain/bin/aarch64-apple-darwin-ld',
-        SIGNER='/usr/local/bin/rcodesign',
-        ARCHS='arm64',
-    )
-    run([sys.executable, src / 'build.py', build_tmp, '--entitlements', entitlements], env=env)
-    app_src = build_tmp / 'ErhaiStatus.app'
-    app_dst = stage / 'ErhaiStatus.app'
-    shutil.copytree(app_src, app_dst, symlinks=False)
-    (app_dst / 'Contents/MacOS/ErhaiStatus').chmod(0o755)
-    for rel in (
-        'Contents/MacOS/ErhaiStatus',
-        'Contents/Info.plist',
-        'Contents/Resources/AppIcon.icns',
-        'Contents/Resources/en.lproj/Localizable.strings',
-        'Contents/Resources/zh-Hans.lproj/Localizable.strings',
-        'Contents/Resources/zh-Hant.lproj/Localizable.strings',
-    ):
-        if not (app_dst / rel).is_file():
-            raise SystemExit(f'Built ErhaiStatus.app missing required file: {rel}')
-    print(f'OK erhaistatus/ErhaiStatus.app (commit {ERHAISTATUS_COMMIT[:8]})')
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--work', type=Path, required=True)
@@ -634,10 +590,7 @@ def main():
                  host / 'ErhaiUsbDiskProxy/ErhaiUsbDiskProxy.json', inc, feat, exp, xnu, work)
     shutil.copyfile(host / 'Sm8750UsbHostStackA2.json', out / 'native-kexts/Sm8750UsbHostStackA2.json')
 
-    # 7. Fork ErhaiStatus-ext (prerelease filter + opt-in toggle, signed with Accessibility entitlement)
-    compile_erhaistatus(args.deps_dir.resolve() if args.deps_dir else work / 'deps', out)
-
-    report = {'clang': clang_ver, 'erhaistatus_commit': ERHAISTATUS_COMMIT, 'files': {}}
+    report = {'clang': clang_ver, 'files': {}}
     for p in sorted(out.rglob('*')):
         if p.is_file():
             report['files'][p.relative_to(out).as_posix()] = sha256_bytes(p.read_bytes())
