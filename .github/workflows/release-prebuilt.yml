@@ -327,14 +327,14 @@ jobs:
           SUMS=$(cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS")
           SUMS_SHA=$(sha256sum "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS" | awk '{print $1}')
           if [ "$MODE" = "prerelease" ]; then
-            NOTICE=$'> [!WARNING]\n> 预发布测试版，仅供测试与问题反馈。日常使用请停留在最新正式版。'
+            NOTICE=$'> [!WARNING]\n> 预发布测试版，日常使用请停留在最新正式版。'
           else
-            NOTICE=$'> [!NOTE]\n> 草稿构建，尚未公开发布。完成验收后请运行 `promote-release.yml` 转为正式版。'
+            NOTICE=$'> [!NOTE]\n> 待验收草稿，尚未公开发布。'
           fi
           NOTES=$(cat <<EOF
           ${NOTICE}
 
-          基于上游 \`${UPSTREAM_TAG}\` 的构建，版本编号采用 \`vYY.M.REV\`。本仓库已启用不可变发布，标签与资产发布后不会原地覆写。
+          基于上游 \`${UPSTREAM_TAG}\`。
 
           ### 变更摘要
 

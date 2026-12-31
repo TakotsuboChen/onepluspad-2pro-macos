@@ -140,7 +140,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 - **待机掉电**：51 分钟短测 `65% -> 65%`（**`0%`**）；**整夜 `35,306 s`（`9 小时 48 分钟`）实测 `62% -> 61%`（仅掉 `1%`，约 `0.10%/h`；即便按 `±1%` 电量计量化误差上界 `2%` 计，亦仅 `0.20%/h`）**。
 - **连续 6/6 轮休眠/唤醒（含自动 `Idle Sleep` `597 s` 与二次连睡 `rebind #6`）**：累计深睡 `39,497.079 s`（`10.97 h`），`suspends 6 (aborted 0)`、`driver cancels 0`，`cxsd 99.83% / ddr 99.86% / apss 99.90%`，`enqueued 12,093 == replayed 12,093`，累计读 `10.93 GB` / 写 `1.91 GB` 全 `0 err / 0 retry`。
 
-### `013d5961`（变基后等效 `6c223ced`，`keep-xhci` + `nub::joinPMtree` + `0x13 pre-sync`）唤醒死锁修复实测
+### `013d5961`（rebase 后等效 `6c223ced`，`keep-xhci` + `nub::joinPMtree` + `0x13 pre-sync`）唤醒死锁修复实测
 
 为消除 VBUS 断电 `s2idle` 唤醒时偶发的 `30 s` `pm=1` AB-BA 死锁（以及 `IOPMrootDomain` 双父边引发的看门狗复位与 `0x14` 竞态取消），后续版本引入 `Sm8750UsbHostNub::joinPMtree()` 重定向电源树、`keep-xhci` 保留控制器电源上下文并在 `PMRD 0x13` 预刷盘：
 
@@ -152,7 +152,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 1. **吞吐上限为 USB 3.2 Gen 1（5 Gbps）**：受控制器信号稳定性与上游 `force_gen1` 约束，顺序读写低于内置 UFS，日常桌面开发与网页浏览流畅。
 2. **硬盘盒兼容性**：若使用会强制进入私有深度休眠且无法唤醒的桥接固件，可能导致唤醒重枚举超时或拒绝重挂；RTL9210 桥接芯片已启用 `usb-storage.quirks=0bda:9210:u` 强制 BOT 模式以提升稳定性。
 3. **当前已验证自动 `Idle Sleep` 与连续多轮休眠**：零 panic / 零错误；仍建议跨不同硬盘盒主控持续回归反馈。
-4. **版本号规则（`vYY.M.REV` + Immutable Releases）**：`ErhaiStatus` 与安装器仅接受纯净三段式 `vMAJOR.MINOR.PATCH` 且忽略 `prerelease`。自 `v1.1.0` 之后，本仓库切换为**独立无前导零 CalVer `vYY.M.REV`**（如 `v26.12.1` → `v27.1.1`，避免与上游 `v1.x` 撞车并 100% 兼容现有三段式客户端），在 Release 正文首行与 `prebuilt-manifest.json` 中标注上游基线（`upstream_tag`），并通过 `--release-version` 将实际 CalVer 写入 `installer.img` 内的 `release.json`、`erhai-installer.json` 与 `src/VERSION`；预发布直接沿用纯净 `vYY.M.REV` Tag 与 GitHub `Pre-release` 徽章，验证通过后原地转正为 `Latest`（零重编）。历史 `v1.0.1` / `v1.1.0` 永久保留不删改；启用 GitHub **Immutable Releases** 后，新发布的 Tag 与资产不可覆写。
+4. **版本号规则（`vYY.M.REV`）**：安装器与 `ErhaiStatus-ext` 仅识别三段式 `vMAJOR.MINOR.PATCH`，默认跳过 `prerelease`（新版已提供开关按需接收预发布更新）。自 `v1.1.0` 之后，本仓库使用不带前导零的 `vYY.M.REV`（如 `v26.12.2` → `v27.1.1`），并在 Release 正文首行与 `prebuilt-manifest.json` 中注明上游基线 `upstream_tag`。构建时通过 `--release-version` 将版本号写入 `installer.img` 内的 `release.json`、`erhai-installer.json` 与 `src/VERSION`。预发布验证通过后直接改为 `Latest`，不重新构建；已发布的标签和资产不再覆盖。
 5. **虚拟机 `krunkit` 注意事项**：`v1.2.0` 起系统已自带 `krunkit`，使用 Docker 或 Linux 虚拟机时请勿通过 Homebrew 安装 `krunkit`，会覆盖系统内置版本导致无法启动；用法见 [`userland/virt/README.md`](../userland/virt/README.md)。
 
 ---
@@ -180,7 +180,7 @@ git push fork fix/your-topic
 - **同步保护**：`.github/workflows/sync-upstream.yml` 每 4 小时（`17 */4 * * *` UTC）同步上游并跑宿主单测。rebase 冲突或单测失败时自动暂停并开同步告警 Issue；检测到上游新正式版时只构建 `draft` 候选版并单独开待验收 Issue，绝不直接发为 `Latest`。
 - **三通道发版**：
   1. **`artifact`**：默认模式，只上传 7 天 CI 产物用于本机自测，不碰 GitHub Releases。
-  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 个资产并通过校验与隐私扫描；维护者优先在 `artifact` 或 `Draft` 阶段完成冒烟验证（未公开不占号），确认需要社区测试再转为 `prerelease` 锁定不可变字节（默认更新器自动忽略）。若已公开的 `prerelease` 发现缺陷，直接跳过该版本号并在旧版顶部标注作废说明，绝不复用或原地覆写。
+  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 个资产并通过校验与隐私扫描；先在 `artifact` 或 `Draft` 阶段完成冒烟验证（未公开不占版本号），需要更多人测试再转为 `prerelease`（默认更新器跳过）。若已公开的预发布发现问题，直接跳过该版本号并在说明顶部注明原因，不复用旧标签或覆盖资产。
   3. **`promote-release.yml`**：经分级浸泡（普通修复至少 24 小时合并发版，驱动或安装改动 72 小时到 7 天，电源或引导改动 1 到 2 周）并覆盖冷启动、重载、热插拔与多轮休眠唤醒后，勾选 `confirm_soak` 并通过 `release` 环境审批，核对 7/7 SHA-256 与 Sigstore 验签再转正为 `Latest`，全程不覆写资产。
 - **坏版处理**：已发布正式版出现严重问题时，先改为 `Pre-release` 摘掉 `Latest`，在正文顶部写明故障与回滚方法，再用最小改动发更高版本号的新版。
 - **云端构建**：全部跑在 `ubuntu-latest`，复用上游未改动组件，在 `ghcr.io/yzddmr6/erhai-macos-build` 容器里重编 6 个原生 kext（`NativeUfs`、`NativeRamBlock`、`ErhaiPower`、`Sm8750UsbHost`、`Sm8750XhciHost`、`ErhaiUsbDiskProxy`），再组装 `installer.img`。
