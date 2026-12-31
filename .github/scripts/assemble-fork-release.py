@@ -70,6 +70,8 @@ def replace_kernel_kexts(upstream_zst, fork_kexts, out_zst):
             if not src.is_file() or src.name == 'build-report.json':
                 continue
             rel = src.relative_to(fork_kexts)
+            if rel.parts[0] not in ('persistent-kexts', 'native-kexts'):
+                continue
             dst = stage / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
@@ -90,6 +92,45 @@ def replace_kernel_kexts(upstream_zst, fork_kexts, out_zst):
                 else:
                     tf.addfile(info)
         subprocess.run(['zstd', '-q', '-T0', '-19', '-f', str(out_tar), '-o', str(out_zst)], check=True)
+
+
+def replace_erhaistatus_app(upstream_zst, fork_app, out_zst):
+    """Replace utilities/install/Applications/ErhaiStatus.app inside erhai-prebuilt-userland.tar.zst."""
+    if not fork_app.is_dir():
+        raise SystemExit(f'Missing built ErhaiStatus-ext app at {fork_app}')
+    with tempfile.TemporaryDirectory(prefix='.repack-userland-') as tmp:
+        tdir = Path(tmp)
+        in_tar = tdir / 'in.tar'
+        out_tar = tdir / 'out.tar'
+        subprocess.run(['zstd', '-d', '-f', str(upstream_zst), '-o', str(in_tar)], check=True)
+        stage = tdir / 'root'
+        stage.mkdir()
+        with tarfile.open(in_tar, 'r') as tf:
+            tf.extractall(stage)
+        target = stage / 'utilities/install/Applications/ErhaiStatus.app'
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(fork_app, target, symlinks=False)
+        exe_rel = 'utilities/install/Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus'
+        if not (stage / exe_rel).is_file():
+            raise SystemExit(f'Missing executable after staging ErhaiStatus-ext: {exe_rel}')
+        with tarfile.open(out_tar, 'w', format=tarfile.GNU_FORMAT) as tf:
+            for item in sorted(stage.rglob('*')):
+                if item.is_dir() and not item.is_symlink():
+                    continue
+                rel = item.relative_to(stage).as_posix()
+                info = tf.gettarinfo(str(item), arcname=rel)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ''
+                info.mtime = 0
+                is_exec = rel == exe_rel or ((item.stat().st_mode & 0o111) and not item.is_symlink() and not rel.startswith('utilities/install/Applications/ErhaiStatus.app/'))
+                info.mode = 0o755 if is_exec else 0o644
+                if item.is_file() and not item.is_symlink():
+                    with item.open('rb') as stream:
+                        tf.addfile(info, stream)
+                else:
+                    tf.addfile(info)
+        subprocess.run(['zstd', '-q', '-T0', '-19', '-f', str(out_tar), '-o', str(out_zst)], check=True)
+    print('erhaistatus-ext replace: PASSED')
 
 
 def scan_privacy(dist):
@@ -198,12 +239,18 @@ def main():
         if sha256_file(dst) != up_sums[name]:
             raise SystemExit(f'Upstream digest mismatch: {name}')
 
-    for name in ('erhai-prebuilt-boot.tar.zst', 'erhai-prebuilt-host-tools.tar.zst',
-                 'erhai-prebuilt-userland.tar.zst'):
+    for name in ('erhai-prebuilt-boot.tar.zst', 'erhai-prebuilt-host-tools.tar.zst'):
         shutil.copyfile(up_dir / name, dist / name)
 
-    replace_kernel_kexts(up_dir / 'erhai-prebuilt-kernel.tar.zst', args.kexts.resolve(),
+    kexts_dir = args.kexts.resolve()
+    replace_kernel_kexts(up_dir / 'erhai-prebuilt-kernel.tar.zst', kexts_dir,
                          dist / 'erhai-prebuilt-kernel.tar.zst')
+    erhai_app = kexts_dir / 'erhaistatus/ErhaiStatus.app'
+    if erhai_app.is_dir():
+        replace_erhaistatus_app(up_dir / 'erhai-prebuilt-userland.tar.zst', erhai_app,
+                              dist / 'erhai-prebuilt-userland.tar.zst')
+    else:
+        raise SystemExit(f'Missing ErhaiStatus-ext bundle in artifact: {erhai_app}')
 
     manifest = json.loads((up_dir / 'prebuilt-manifest.json').read_text())
     manifest['version'] = version
@@ -211,6 +258,12 @@ def main():
     manifest['fork_repo'] = FORK_SLUG.decode('ascii')
     dvers = build_mod['driver_versions']()
     comps = manifest.setdefault('components', {})
+    report_path = kexts_dir / 'build-report.json'
+    if report_path.is_file():
+        erhai_commit = json.loads(report_path.read_text()).get('erhaistatus_commit')
+        if erhai_commit:
+            comps['utilities'] = hashlib.sha256(f"{comps.get('utilities', '')}+{erhai_commit}".encode()).hexdigest()
+            manifest['erhaistatus_ext_commit'] = erhai_commit
     drvs = comps.setdefault('drivers', {})
     for group in ('power', 'storage', 'usb'):
         if group in dvers:
