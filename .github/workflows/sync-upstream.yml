@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-external-nvme'
+    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-ext'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -127,7 +127,7 @@ jobs:
           NEW_EXT=$(git rev-parse HEAD)
           NEED_RELEASE=false
           if [ -n "$UP_TAG" ]; then
-            if ! gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '[.[] | select(.draft | not) | .body // ""] | join("\n")' | grep -qF "\`${UP_TAG}\`"; then
+            if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '[.[][] | (.body // "") + "\n" + (.name // "")] | join("\n")' | grep -qF "\`${UP_TAG}\`"; then
               NEED_RELEASE=true
             fi
           fi
@@ -186,7 +186,35 @@ jobs:
     uses: ./.github/workflows/release-prebuilt.yml
     with:
       upstream_tag: ${{ needs.sync.outputs.upstream_tag }}
-      publish: true
+      mode: draft
     secrets:
       SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
       PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}
+
+  notify-draft:
+    needs: [sync, release]
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Notify maintainer about staged Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          ISSUE_TITLE: '上游同步待处理 (Upstream sync needs attention)'
+        run: |
+          set -euo pipefail
+          BODY=$(cat <<EOF
+          检测到上游新正式版 \`${UP_TAG}\`，已自动完成 rebase 与宿主单测，并生成 **Draft 候选 Release**（**未直接发布为 Latest**）。
+
+          - **下一步**：请下载 Draft 资产完成真机验证与浸泡测试（冷启动 / 热插拔 / 多轮休眠唤醒 / 回滚检查），确认稳定后再手动运行 **\`Promote release to stable\`** 工作流转正。
+          - **运行记录**：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )
+          EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment -R "$GITHUB_REPOSITORY" "$EXISTING" --body "$BODY"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
+          fi

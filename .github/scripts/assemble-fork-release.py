@@ -17,7 +17,7 @@ import tomllib
 
 REPO = Path(__file__).resolve().parents[2]
 UPSTREAM_RELEASES = 'https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download'
-FORK_SLUG = b'TakotsuboChen/onepluspad-2pro-macos-external-nvme'
+FORK_SLUG = b'TakotsuboChen/onepluspad-2pro-macos-ext'
 PRIVACY_REGEXES = (
     re.compile(rb'(?<!/var)/(?:home|Users)/[A-Za-z0-9._-]+/'),
     re.compile(rb'\b192\.168\.\d{1,3}\.\d{1,3}\b'),
@@ -187,6 +187,8 @@ def main():
 
     manifest = json.loads((up_dir / 'prebuilt-manifest.json').read_text())
     manifest['version'] = version
+    manifest['upstream_tag'] = args.upstream_tag
+    manifest['fork_repo'] = FORK_SLUG.decode('ascii')
     dvers = build_mod['driver_versions']()
     comps = manifest.setdefault('components', {})
     drvs = comps.setdefault('drivers', {})

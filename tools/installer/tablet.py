@@ -59,7 +59,7 @@ SAVED_FILES = ('identity/IDENTITY.BIN', PACK, 'kept/unixnu.toml')
 MIN_BATTERY = 30
 MODES = ('update', 'reinstall-macos', 'install', 'install-external', 'restore-android', 'update-installer')
 MIN_EXTERNAL_USB_BYTES = 48 * GIB
-RELEASES_API = 'https://api.github.com/repos/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases'
+RELEASES_API = 'https://api.github.com/repos/TakotsuboChen/onepluspad-2pro-macos-ext/releases'
 # Linux sends a SYN at 0, 1, 3 and 7 s (initial RTO 1 s, RFC 6298 2.1, doubled each time): four tries.
 RELEASE_TIMEOUT = 15
 # Language, locale and time zone of each region the installer offers; the Wi-Fi country code is the locale's region.

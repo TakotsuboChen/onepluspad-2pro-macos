@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 > [!IMPORTANT]
-> # 外置 USB-C NVMe 版（Soft Fork）
+> # 扩展软分叉（`onepluspad-2pro-macos-ext`）
 >
-> 本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉**，让平板从外置 USB-C NVMe 固态硬盘原生运行 macOS（**已有 `macos_esp` 引导分区时完整保留内置 Android 数据；纯原厂新机首次需切分引导分区并清空一次 Android 数据**），并对齐上游的安装、OTA 更新与恢复体验。
+> 本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**可扩展薄补丁栈软分叉**。当前已落地**外置 USB-C NVMe 原生启动**与 **VBUS 断电 `s2idle` 低功耗休眠**（**已有 `macos_esp` 引导分区时完整保留内置 Android 数据；纯原厂新机首次需切分引导分区并清空一次 Android 数据**），同时预留后续其他硬件/功能扩展余量。
 >
-> [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-external-nvme?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+> [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 >
 > | 特性 | 上游内置 UFS 版 | 本分支外置 USB-C NVMe 版 |
 > | :--- | :--- | :--- |
@@ -17,8 +17,8 @@
 >
 > - **为什么做这个分支**：不挤占平板内置 UFS 空间、macOS 可随外置盘自由更换升级，并提供 VBUS 断电超低待机功耗休眠（同时保持与上游一致的更新/恢复体验）。
 > - **完整指南（硬件准备 / 安装更新 / 回滚 / 源码构建 / 差异总表）**：**[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)**
-> - **分支隔离**：`main` / `dev` 严格快进镜像上游（0 自定义）；默认分支 **`external-usb-nvme`** 仅叠加外置启动薄补丁栈；提非外置 PR 请从 `origin/dev` 切出。
-> - **问题反馈**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动；**相关问题请提交至[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/issues)，不要发到上游。**
+> - **分支隔离与发布**：`main` / `dev` 严格快进镜像上游（0 自定义）；默认分支 **`external-usb-nvme`** 仅叠加可扩展补丁栈；普通用户请直接下载 **Immutable Releases**（未来版本采用独立无前导零 CalVer **`vYY.MM.REV`**，标题与 manifest 双标上游基线）；提非外置 PR 请从 `origin/dev` 切出。
+> - **问题反馈**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动；**相关问题请提交至[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)，不要发到上游。**
 
 ---
 
