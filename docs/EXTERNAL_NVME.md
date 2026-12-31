@@ -1,10 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# 外置 USB-C NVMe 软分叉完整指南 / External USB-C NVMe Guide
+# 外置 USB-C NVMe 使用指南
 
-本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉（Soft Fork）**，目标是让一加平板 2 Pro / OPPO Pad 4 Pro / OnePlus Pad 3 从外置 USB-C NVMe 固态硬盘原生运行 macOS（**已有 `macos_esp` + `macos_nvram` 时完整保留内置 Android 数据与分区布局；纯原厂新机首次安装需收缩 `userdata` 创建这两个引导分区并清空一次 Android 数据**，确认页会明确列出），并保持与上游一致的安装、OTA 更新与恢复体验。
+本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的扩展分支，当前提供外置 USB-C NVMe 原生启动与断电休眠。已有 `macos_esp` 和 `macos_nvram` 时保留内置 Android 数据；原厂新机首次安装需新建这两个引导分区并清空一次 Android 数据。
 
-> **重要提示**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 中明确说明不收录外置硬盘启动（以免维护两套安装与恢复路径）。  
-> **所有与本扩展分支（外置 USB-C NVMe 启动、断电休眠、更新器等）相关的问题，请在[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) 提交，不要提交到上游官方仓库。**
+> **反馈说明**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动。本分支相关问题请提交到[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)，不要提到上游仓库。
 
 ---
 
@@ -175,15 +174,15 @@ git push fork fix/your-topic
 
 ---
 
-## 自动同步与发布纪律（Immutable Releases + 三通道浸泡）
+## 自动同步与发布流程
 
-- **同步断路保护（`.github/workflows/sync-upstream.yml`）**：每天定时（`03:17 UTC` / `11:17 CST`）同步上游并执行宿主单测；若 rebase 产生冲突或单测失败会暂停并开 Issue 提醒；检测到上游新正式版时**绝不自动发布 `Latest`**，仅触发 `release-prebuilt.yml` 的 **`draft`** 模式构建候选并开 Issue 提醒维护者真机验收。
-- **三通道构建与审批转正**：
-  1. **`artifact`（默认）**：仅上传 7 天 CI Artifact，供本机自测，零影响线上用户；
-  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 资产并通过 `verify_clean_prebuilt()` + 隐私扫描；`prerelease` 模式下锁定不可变字节供志愿测试者自愿验证（默认 OTA 更新器忽略 `prerelease`）；
-  3. **`promote-release.yml`（受 `release` Environment 审批保护）**：完成分级浸泡（普通修复 ≥ 24h 聚合，驱动/安装 ≥ 72h–7d 且遇 blocker 归零计时，电源/引导 ≥ 1–2 周并覆盖冷启动、重载、热插拔、多轮休眠唤醒）并勾选 `confirm_soak` 后，校对 7/7 SHA-256 摘要，再执行 `--prerelease=false --latest`（**零 `--clobber` 原地覆写**）。
-- **坏版应急 SOP**：一旦已发布正式版发现严重回归，严禁原地覆写或复用 Tag；先将其改回 `Pre-release`（摘掉 `Latest` 停止更新器命中），在正文顶置 `WARNING: BROKEN / YANKED` 与回滚步骤，再以最小 Diff 发布更高 `REV` 的修复版。
-- 云端构建全程运行在 `ubuntu-latest`（无需 `macos-26`、无需 KDK、无需私有 Apple SDK）：复用上游官方 Release 未改组件、在 `ghcr.io/yzddmr6/erhai-macos-build` 容器内以纯开源头文件重编 `storage` / `usb` / `power` 3 组共 16 个 `.o`，并从纯开源依赖组装 `installer.img`。
+- **同步保护**：`.github/workflows/sync-upstream.yml` 每天 `03:17 UTC` 同步上游并跑宿主单测。rebase 冲突或单测失败时自动暂停并开 Issue 提醒；检测到上游新正式版时只构建 `draft` 候选版并开 Issue，绝不直接发为 `Latest`。
+- **三通道发版**：
+  1. **`artifact`**：默认模式，只上传 7 天 CI 产物用于本机自测，不碰 GitHub Releases。
+  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 个资产并通过校验与隐私扫描；`prerelease` 会锁定不可变字节供志愿测试，默认更新器自动忽略。
+  3. **`promote-release.yml`**：经分级浸泡（普通修复至少 24 小时合并发版，驱动或安装改动 72 小时到 7 天，电源或引导改动 1 到 2 周）并覆盖冷启动、重载、热插拔与多轮休眠唤醒后，勾选 `confirm_soak` 并通过 `release` 环境审批，核对 7/7 SHA-256 再转正为 `Latest`，全程不覆写资产。
+- **坏版处理**：已发布正式版出现严重问题时，先改为 `Pre-release` 摘掉 `Latest`，在正文顶部写明故障与回滚方法，再用最小改动发更高版本号的新版。
+- **云端构建**：全部跑在 `ubuntu-latest`，复用上游未改动组件，在 `ghcr.io/yzddmr6/erhai-macos-build` 容器里重编 `storage`、`usb`、`power` 三组驱动，再组装 `installer.img`。
 
 ---
 

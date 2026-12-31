@@ -1,24 +1,23 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 > [!IMPORTANT]
-> # Extended Soft Fork (`onepluspad-2pro-macos-ext`)
+> # onepluspad-2pro-macos-ext
 >
-> This repository is an **extensible thin patch-stack soft fork** of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos). It currently provides native macOS booting from an **external USB-C NVMe SSD** and **VBUS-cut `s2idle` standby** (preserving internal Android data whenever `macos_esp` + `macos_nvram` already exist; a stock tablet without them wipes Android data once to carve those boot partitions), while leaving room for future extensions.
+> An extended branch based on [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos). It currently supports booting native macOS from an external USB-C NVMe SSD with VBUS-cut sleep, and leaves room for further extensions. Internal Android data is kept when `macos_esp` already exists; stock tablets wipe Android data once to create the boot partitions.
 >
 > [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 >
-> | Feature | Upstream Internal UFS | This External USB-C NVMe Fork |
+> | Feature | Upstream Internal UFS | This Branch |
 > | :--- | :--- | :--- |
-> | **Internal UFS footprint** | Tens to hundreds of GiB (`macos` partition) | Only **`1.01 GiB`** (`1 GiB` `macos_esp` + `8 MiB` `macos_nvram`, **no internal `macos` partition**) |
-> | **System disk** | Internal UFS `macos` partition | External USB-C NVMe whole disk (512 B GPT; ~`13 GiB` system on a 237.5 GiB drive) |
-> | **Internal Android data** | Wiped during initial repartition | Preserved when `macos_esp` exists; wiped once on a stock tablet to create boot partitions |
-> | **Deep sleep (`s2idle`)** | ~2% / overnight | Cuts 5 V VBUS + freezes/verifies disk proxy; **9h48m overnight sleep dropped `1%`** (`62% -> 61%`, **`~0.10%/h`**), 6/6 consecutive sleeps, **`99.86%`** DDR residency |
-> | **Link speed** | Internal UFS (~4.35 GB/s) | USB 3.2 Gen 1 (5 Gbps cap) |
-> | **OTA updates** | `ErhaiStatus` → Boot Menu → `installer.img` | **Identical flow**, pointed at this fork's official releases |
+> | **Internal UFS usage** | Tens to hundreds of GiB | **`1.01 GiB`** only: `1 GiB` `macos_esp` + `8 MiB` `macos_nvram`, no internal `macos` partition |
+> | **System disk** | Internal UFS `macos` partition | External USB-C NVMe whole disk, ~`13 GiB` used for the system |
+> | **Internal Android data** | Wiped on initial repartition | Preserved when `macos_esp` exists; wiped once on stock tablets |
+> | **Deep sleep** | ~2% / overnight | Cuts 5 V VBUS; 9h48m overnight used `1%` with `99.86%` DDR residency |
+> | **Link speed** | Internal UFS, ~4.35 GB/s | USB 3.2 Gen 1, 5 Gbps |
+> | **OTA updates** | `ErhaiStatus` → Boot Menu → `installer.img` | Same flow, pointed at this repository's Releases |
 >
-> - **Why this fork**: Keeps internal UFS free for Android/Linux, lets you swap or upgrade macOS on external USB-C NVMe drives, and adds VBUS-cut `s2idle` standby (~`0.10%/h`) with the same OTA experience as upstream.
-> - **Full guide (hardware / install & OTA / rollback / source build / patch table)**: **[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)**
-> - **Branch hygiene & releases**: `main` / `dev` strictly fast-forward mirror upstream (zero custom commits); **`external-usb-nvme`** carries only the extensible patch stack; end users should consume **Immutable Releases** (future releases use independent leading-zero-free CalVer **`vYY.MM.REV`**, double-labeled with the upstream baseline); branch non-external upstream PRs from `origin/dev`.
-> - **Issues**: Upstream declined external-drive booting in [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047); **please open external-NVMe issues in [this fork's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues), not upstream.**
+> - **Full guide**: **[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)** for hardware, install/OTA, rollback, and source builds.
+> - **Branches & releases**: `main` and `dev` mirror upstream verbatim; the default branch is `external-usb-nvme`. Use GitHub Releases for daily installs. Future releases use `vYY.MM.REV` with Immutable Releases enabled. Open non-external upstream PRs from `origin/dev`.
+> - **Issues**: Upstream declined external-drive booting in [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047). File issues for this branch in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues).
 
 ---
 
