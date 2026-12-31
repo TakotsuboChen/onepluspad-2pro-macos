@@ -20,7 +20,7 @@ Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.co
 Paste the prompt below instead of the upstream `AGENT-INSTALL.md` prompt further down, which targets the internal UFS layout.
 
 ```text
-Read https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md in full first, and use the latest stable release from https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases, not upstream or prereleases. Confirm with me before taking any action: tablet model and active Android slot a or b, external USB-C NVMe enclosure and target whole disk, whether macos_esp already exists (stock tablets wipe internal Android once), and whether this is a fresh external install or a non-destructive upgrade. Never pick the internal UFS clean install, overwrite IDENTITY.BIN, erase disks, or auto-reboot without explicit confirmation.
+Read https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md in full first, and pick a release from https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases rather than upstream. Confirm with me before taking any action: whether to use the latest stable release or a prerelease, tablet model and active Android slot a or b, external USB-C NVMe enclosure and target whole disk, whether macos_esp already exists (stock tablets wipe internal Android once), and whether this is a fresh external install or a non-destructive upgrade. Never pick the internal UFS clean install, overwrite IDENTITY.BIN, erase disks, or auto-reboot without explicit confirmation.
 ```
 
 <sub>Upstream README follows verbatim below. Where it differs, this section and `docs/EXTERNAL_NVME.md` take precedence.</sub>

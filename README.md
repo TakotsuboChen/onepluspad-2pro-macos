@@ -20,7 +20,7 @@
 把下方内容发给 AI 助手。下文上游原文里的 `AGENT-INSTALL.md` 提示词针对内置 UFS 方案，请勿混用。
 
 ```text
-请先完整阅读 https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md，并从 https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases 获取最新正式版，不要使用上游仓库或预发布版。操作前请逐项向我确认：平板型号与当前 Android 槽位 a 或 b、外置 USB-C NVMe 硬盘盒型号与目标整盘设备、是否已有 macos_esp（原厂新机将清空内置 Android 一次）、以及是首次安装外置盘还是无损升级。确认后再协助执行；严禁误选内置 UFS 全新安装、覆盖 IDENTITY.BIN、未经确认擦除磁盘或自动重启设备。
+请先完整阅读 https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md，并从 https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases 选择版本，不要使用上游仓库。操作前请逐项向我确认：使用最新正式版还是预发布版、平板型号与当前 Android 槽位 a 或 b、外置 USB-C NVMe 硬盘盒型号与目标整盘设备、是否已有 macos_esp（原厂新机将清空内置 Android 一次）、以及是首次安装外置盘还是无损升级。确认后再协助执行；严禁误选内置 UFS 全新安装、覆盖 IDENTITY.BIN、未经确认擦除磁盘或自动重启设备。
 ```
 
 <sub>下方为上游原文，内容冲突处以上方说明和 `docs/EXTERNAL_NVME.md` 为准。</sub>
