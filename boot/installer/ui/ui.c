@@ -43,7 +43,8 @@ enum {
     S_SIZES, S_CHANGE, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR,
+    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_INCLUDE_PRE, S_PRERELEASE_NOTE,
+    S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR,
     S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_POWERING_OFF, S_HOST_BUSY_TITLE,
     S_HOST_BUSY_NOTE, S_FILLING, S_PRESS_POWER, S_COUNT
 };
@@ -144,6 +145,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
     [S_REBOOTING] = { "正在重启…", "Restarting…" },
     [S_CHECK_UPDATE] = { "检查新版本", "Check for update" },
+    [S_INCLUDE_PRE] = { "包含预发布版", "Include prereleases" },
+    [S_PRERELEASE_NOTE] = { "这是预发布测试版，仅供测试与问题反馈。", "This is a prerelease build for testing and feedback." },
     [S_CHECKING] = { "正在检查新版本…", "Checking for a new version…" },
     [S_UP_TO_DATE] = { "当前已是最新版本 (%s)", "Already on the latest version (%s)" },
     [S_CHECK_ERR] = { "无法检查更新：%s", "Could not check for updates: %s" },
@@ -487,6 +490,16 @@ static void on_default_system(lv_event_t *e)
     send_action("default_system", "value", lv_event_get_user_data(e), NULL, NULL);
 }
 
+static void on_prerelease(lv_event_t *e)
+{
+    (void)e;
+    int next = !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cur, "include_prerelease"));
+    cJSON *m = cJSON_CreateObject();
+    cJSON_AddStringToObject(m, "action", "include_prerelease");
+    cJSON_AddBoolToObject(m, "value", next);
+    ui_send(m);
+}
+
 static void build_welcome(const cJSON *m)
 {
     char a[256], b[256];
@@ -561,6 +574,19 @@ static void build_welcome(const cJSON *m)
         if (finished)   /* an installation that stopped is carried on first */
             button(row, 480, 130, T(S_CHECK_UPDATE), 0, on_action, "check_update");
         button(row, 360, 130, T(saved ? S_RESTART_NOW : S_REBOOT_MENU), 0, on_reboot, NULL);
+        if (finished) {
+            int pre = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "include_prerelease"));
+            lv_obj_t *pre_btn = button(left, 560, 110, T(S_INCLUDE_PRE), 0, on_prerelease, NULL);
+            if (pre) {
+                lv_obj_set_style_bg_color(pre_btn, lv_color_hex(0x1B283D), 0);
+                lv_obj_set_style_border_color(pre_btn, lv_color_hex(0x9CBEFF), 0);
+                lv_obj_t *label = lv_obj_get_child(pre_btn, 0);
+                lv_obj_align(label, LV_ALIGN_CENTER, (44 + 16) / 2, 0);
+                lv_obj_t *mark = box(pre_btn, 0, 0, 44, 44, 0x9CBEFF, -1, 0, 22);
+                lv_obj_align_to(mark, label, LV_ALIGN_OUT_LEFT_MID, -16, 0);
+                check(mark, 44);
+            }
+        }
         const cJSON *uc = cJSON_GetObjectItemCaseSensitive(m, "update_check");
         const char *st = jstr(uc, "state");
         if (st && !strcmp(st, "checking")) {
@@ -1322,6 +1348,8 @@ static void build_confirm(const cJSON *m)
     if (mode_is(m, "update-installer")) {
         snprintf(a, sizeof a, T(S_CONFIRM_INSTALLER), jstr(m, "target_version") ? jstr(m, "target_version") : "");
         text(card, a, F96, C_FG, 0);
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "target_prerelease")))
+            text(card, T(S_PRERELEASE_NOTE), F44, C_AMBER, 1708);
     } else {
         text(card, T(mode_is(m, "restore-android") ? S_CONFIRM_RESTORE : S_CONFIRM_TITLE), F96, C_FG, 0);
     }

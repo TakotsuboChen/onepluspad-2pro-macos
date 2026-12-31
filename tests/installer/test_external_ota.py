@@ -9,6 +9,7 @@ import runpy
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import uuid
@@ -67,7 +68,60 @@ class ExternalOtaTests(unittest.TestCase):
         with mock.patch.object(tablet.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(entries).encode())):
             got = tablet.latest_release()
         self.assertEqual(got['version'], '26.12.1')
+        self.assertFalse(got['prerelease'])
+        with mock.patch.object(tablet.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(entries).encode())):
+            got_pre = tablet.latest_release(include_prerelease=True)
+        self.assertEqual(got_pre['version'], '26.12.2')
+        self.assertTrue(got_pre['prerelease'])
         self.assertIsNone(tablet.parse_version('v1.1.0-ext.1'))
+
+    def test_setup_server_include_prerelease_toggle(self):
+        seen = []
+        def fake_latest(include_prerelease=False):
+            seen.append(include_prerelease)
+            if include_prerelease:
+                return dict(version='26.12.2', tag='v26.12.2', prerelease=True,
+                            sums_url='https://x/v26.12.2/PREBUILT-SHA256SUMS',
+                            image_url='https://x/v26.12.2/installer.img')
+            return dict(version='26.12.1', tag='v26.12.1', prerelease=False,
+                        sums_url='https://x/v26.12.1/PREBUILT-SHA256SUMS',
+                        image_url='https://x/v26.12.1/installer.img')
+        with tempfile.TemporaryDirectory() as tmp:
+            sent = []
+            net = Path(tmp) / 'erhai-net'
+            net.write_text('#!/bin/sh\necho \'{"state":"COMPLETED","ip":"10.0.0.2"}\'\n')
+            net.chmod(0o755)
+            class StubProbe:
+                def __init__(self, mode, **kw):
+                    self.mode = mode
+                    self.external_macos = None
+                    self.table = types.SimpleNamespace(parts=[], sectors=0)
+                    self.model = {'name': 'erhai'}
+                def cleanup(self): pass
+                def connect(self): pass
+                def installed_layout(self): return 'android-macos'
+                def read_esp(self): return dict(version=dict(version='26.12.1', macos='27.3.1 (26C91)'), state={})
+                def power(self): return 80, True
+                def modes(self, esp): return ['update']
+                def boot_choices(self, esp, systems): return None
+                def path(self, p): return Path(tmp) / 'missing'
+            srv = setup_server.Server(lambda line: sent.append(json.loads(line)), installer=StubProbe, net=str(net),
+                               release=dict(version='26.12.1', macos='27.3.1 (26C91)'),
+                               mark=lambda: None, latest_release=fake_latest)
+            srv.start()
+            self.assertFalse(sent[-1]['include_prerelease'])
+            srv.handle(dict(action='check_update'))
+            srv.checking.join(5)
+            self.assertEqual(seen, [False])
+            self.assertEqual(sent[-1]['update_check']['state'], 'up_to_date')
+            srv.handle(dict(action='include_prerelease', value=True))
+            self.assertTrue(sent[-1]['include_prerelease'])
+            srv.handle(dict(action='check_update'))
+            srv.checking.join(5)
+            self.assertEqual(seen, [False, True])
+            self.assertEqual(sent[-1]['screen'], 'confirm')
+            self.assertEqual(sent[-1]['target_version'], '26.12.2')
+            self.assertTrue(sent[-1]['target_prerelease'])
 
     def test_parse_gpt_apfs_and_crc_check(self):
         with tempfile.TemporaryDirectory() as tmp:

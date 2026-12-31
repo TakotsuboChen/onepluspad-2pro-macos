@@ -65,7 +65,8 @@ def main():
         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (0.14.0)',
                                             '无法检查更新：<urlopen error [Errno 101] Network unreachable>'))
           for step in (m, {'tap': label})),
-        {'tap': '更换网络或代理'}, {'tap': '重装 macOS'},
+        {'tap': '更换网络或代理'}, {'tap': '包含预发布版'},
+        dict(welcome_installed, include_prerelease=True), {'tap': '包含预发布版'}, {'tap': '重装 macOS'},
         first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'},
         {'tap': '调整大小'}, {'press': [310, 620]}, {'move': [984, 900]}, {'release': 1}, {'tap': '120 GB'}, {'tap': '117 GB'},
         # Continue does nothing while the number is out of range.
@@ -107,6 +108,7 @@ def main():
         *restore,
         *(step for m, label in zip(environment, ('更新安装环境到 0.15.0', '正在更新', '安装环境已更新'))
           for step in (m, {'tap': label})), {'tap': '重启'},
+        dict(environment[0], target_prerelease=True), {'tap': '这是预发布测试版，仅供测试与问题反馈。'},
         errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'}, {'tap': '正在关机…'},
         first['charging'], {'tap': '76%'}, {'tap': '正在充电  ·  Charging'}, {'tap': '按电源键开机  ·  Press the power button to start'},
         dict(first['charging'], filling=False), {'tap': '已接电源  ·  power connected'},
@@ -125,6 +127,7 @@ def main():
         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
         {'action': 'default_system', 'value': 'linux'}, {'action': 'default_system', 'value': 'android'}, {'action': 'reboot'},
         {'action': 'check_update'}, {'action': 'change_network'},
+        {'action': 'include_prerelease', 'value': True}, {'action': 'include_prerelease', 'value': False},
         {'action': 'mode', 'value': 'reinstall-macos'},
         *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux}}
           for android, linux in ((16, 221), (120, 99), (120, 274))), {'action': 'back'},

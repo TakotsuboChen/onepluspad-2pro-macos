@@ -182,6 +182,7 @@ class Server(tablet.Events):
         self.sizes = {}   # GiB by system, of the layout chosen
         self.change = None   # what an update does to macOS (TabletInstaller.new_macos)
         self.checking = None   # the thread of the release check the welcome screen waits for
+        self.include_prerelease = False
         self.target_release = None
         self.region = 'zh_CN'
         self.account = {}
@@ -313,7 +314,7 @@ class Server(tablet.Events):
                     installed=installed, modes=modes,
                     change=probe.macos_change(self.esp['version'])[1] if 'update' in modes and
                     self.esp['version'].get('macos') != self.release.get('macos') else None,
-                    update_check=None)
+                    update_check=None, include_prerelease=self.include_prerelease)
 
     def show_check(self, state, version=None, detail=None):
         """The welcome screen with a release check's state; Back to it later shows it without."""
@@ -330,7 +331,10 @@ class Server(tablet.Events):
         """The release check, in a thread of its own: the buttons work while the network takes its time."""
         latest = failure = None
         try:
-            latest = self.latest_release()
+            try:
+                latest = self.latest_release(include_prerelease=self.include_prerelease)
+            except TypeError:
+                latest = self.latest_release()
         except Exception as error:
             self.report(f'Release check failed: {error}')
             failure = ' '.join(str(error).split())[:300] or type(error).__name__
@@ -518,7 +522,8 @@ class Server(tablet.Events):
         seconds = sum(progress.total[n] / nominal_rate(n) for n in progress.steps)
         return dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),
                     reserved=self.reserved(layout), change=self.shown_change(),
-                    target_version=self.target_release['version'] if self.target_release else None)
+                    target_version=self.target_release['version'] if self.target_release else None,
+                    target_prerelease=bool(self.target_release and self.target_release.get('prerelease')))
 
     def shown_change(self):
         return self.change and {key: self.change[key] for key in ('from', 'to', 'gib')}
@@ -683,6 +688,10 @@ class Server(tablet.Events):
                 if self.esp.get('default') != target:
                     raise RuntimeError('Could not verify the default system on the ESP')
                 self.send(self.welcome(saved=True))
+        elif kind == 'include_prerelease' and screen == 'welcome':
+            self.include_prerelease = bool(action.get('value'))
+            self.checking = None
+            self.send(self.welcome())
         elif kind == 'check_update' and screen == 'welcome':
             self.mode = 'check-update'
             self.change = self.target_release = None

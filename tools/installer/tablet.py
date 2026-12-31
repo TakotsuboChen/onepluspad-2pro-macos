@@ -102,9 +102,9 @@ def parse_version(text):
     return tuple(int(part) for part in match.groups()) if match else None
 
 
-def latest_release(releases_url=RELEASES_API):
-    """Newest non-draft, non-prerelease official release from the GitHub Releases list
-    that publishes both PREBUILT-SHA256SUMS and installer.img, or None."""
+def latest_release(releases_url=RELEASES_API, include_prerelease=False):
+    """Newest non-draft release (excluding prereleases unless INCLUDE_PRERELEASE is true)
+    from the GitHub Releases list that publishes both PREBUILT-SHA256SUMS and installer.img, or None."""
     request = urllib.request.Request(
         releases_url,
         headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'onepluspad-2pro-macos'},
@@ -113,7 +113,9 @@ def latest_release(releases_url=RELEASES_API):
         entries = json.loads(response.read().decode('utf-8'))
     best = None
     for entry in entries if isinstance(entries, list) else ():
-        if not isinstance(entry, dict) or entry.get('draft') or entry.get('prerelease'):
+        if not isinstance(entry, dict) or entry.get('draft'):
+            continue
+        if entry.get('prerelease') and not include_prerelease:
             continue
         tag = entry.get('tag_name') or ''
         parsed = parse_version(tag)
@@ -126,6 +128,7 @@ def latest_release(releases_url=RELEASES_API):
         candidate = (parsed, dict(
             version='.'.join(str(n) for n in parsed),
             tag=tag,
+            prerelease=bool(entry.get('prerelease')),
             sums_url=sums['browser_download_url'],
             image_url=img['browser_download_url'],
         ))
