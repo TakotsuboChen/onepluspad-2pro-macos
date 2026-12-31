@@ -236,10 +236,10 @@ jobs:
           TARGET_SHA=$(git rev-parse HEAD)
           SUMS=$(cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS")
           NOTES=$(cat <<EOF
-          扩展软分叉预编译候选发行版（**based on upstream \`${UPSTREAM_TAG}\`**, commit \`${COMMIT}\`）。
+          基于上游 \`${UPSTREAM_TAG}\` 的预编译候选版，对应提交 \`${COMMIT}\`。
 
-          - **版本规则**：无前导零 CalVer \`vYY.MM.REV\`（独立于上游版本号，兼容三段式 OTA 更新器）。
-          - **不可变发布**：启用 Immutable Releases 后禁止原地覆写任何资产或移动 Tag；如需转正为正式版，请完成真机浸泡验证后运行 \`promote-release.yml\`。
+          - 版本使用 \`vYY.MM.REV\`，独立于上游编号，兼容现有更新器。
+          - 本仓库已启用不可变发布，发布后不能原地覆写资产；完成真机验证后请运行 \`promote-release.yml\` 转为正式版。
 
           ### SHA-256
           \`\`\`text
