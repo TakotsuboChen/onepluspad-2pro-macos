@@ -53,7 +53,9 @@ static InputHold inputHold;
 static bool pdStop;
 static bool refreshNow;
 static bool sleepVbusPending;
+static bool sleepVbusApplyPending;
 static bool sleepVbusCutReq;
+static bool chargerReady;
 static uint32_t sleepVbusSeq, sleepVbusDone;
 static int sleepVbusResult;
 static int sleepVbusWait;
@@ -329,8 +331,16 @@ static void clearMeasurements();
 static void connector(uint64_t now);
 static Facts facts(uint64_t now);
 static void keepAwake(bool want);
+static void finishSleepVbus(int rc);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
-    if (!ready) keepAwake(false);   // charge() ends it otherwise, and does not run without the service
+    IOLockLock(runtime.lock);
+    chargerReady = ready;
+    if (!ready) sleepVbusApplyPending = false;
+    IOLockUnlock(runtime.lock);
+    if (!ready) {
+        finishSleepVbus(-19);
+        keepAwake(false);   // charge() ends it otherwise, and does not run without the service
+    }
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
     if (pd != session.pd) session.model.firmwareReset();
@@ -759,23 +769,22 @@ static void finishSleepVbus(int rc) {
 }
 static void supplyPort(uint64_t now) {
     PbmState &b = session.battery;
+    IOLockLock(runtime.lock);
+    const bool applyVbus = sleepVbusApplyPending;
+    const bool vbusUrgent = sleepVbusPending;
+    const bool vbusCutNow = sleepVbusCutReq;
+    sleepVbusApplyPending = false;
+    IOLockUnlock(runtime.lock);
+    if (applyVbus) otg.requestSleepCut(vbusCutNow);
     if (otg.inFlight && b.last_set_done != session.setDone && b.last_set.tag == otg.kTag) {
         const OtgSource::Step doneStep = otg.inFlight;
         const int32_t res = b.last_set_result;
         otg.answered(res, now);
-        IOLockLock(runtime.lock);
-        const bool pending = sleepVbusPending;
-        const bool wantOff = sleepVbusCutReq;
-        IOLockUnlock(runtime.lock);
-        if (pending && (res != 0 ? (wantOff ? doneStep == OtgSource::Off : (doneStep == OtgSource::On || doneStep == OtgSource::ApEnable || doneStep == OtgSource::Switch))
-                                 : (wantOff ? doneStep == OtgSource::Off : doneStep == OtgSource::On))) {
+        if (vbusUrgent && (res != 0 ? (vbusCutNow ? doneStep == OtgSource::Off : (doneStep == OtgSource::On || doneStep == OtgSource::ApEnable || doneStep == OtgSource::Switch))
+                                    : (vbusCutNow ? doneStep == OtgSource::Off : doneStep == OtgSource::On))) {
             finishSleepVbus(res != 0 ? -5 : 0);
         }
     }
-    IOLockLock(runtime.lock);
-    const bool vbusUrgent = sleepVbusPending;
-    const bool vbusCutNow = sleepVbusCutReq;
-    IOLockUnlock(runtime.lock);
     if (vbusUrgent && !vbusCutNow) {
         const Facts f = facts(now);
         if (f.usb.known && f.usb.online) {
@@ -1208,12 +1217,12 @@ extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
     IOLock *lock = __atomic_load_n(&erhaipower::snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return -19;
     IOLockLock(lock);
-    if (!erhaipower::runtime.up || !erhaipower::runtime.channel) {
+    if (!erhaipower::runtime.up || !erhaipower::runtime.channel || !erhaipower::chargerReady) {
         IOLockUnlock(lock);
         return -19;
     }
-    erhaipower::otg.requestSleepCut(cut);
     erhaipower::sleepVbusCutReq = cut;
+    erhaipower::sleepVbusApplyPending = true;
     erhaipower::sleepVbusPending = true;
     erhaipower::sleepVbusResult = -60;
     const uint32_t seq = ++erhaipower::sleepVbusSeq;
@@ -1225,7 +1234,10 @@ extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
            IOLockSleepDeadline(lock, &erhaipower::sleepVbusWait, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
     }
     const int rc = erhaipower::sleepVbusDone == seq ? erhaipower::sleepVbusResult : -60;
-    if (erhaipower::sleepVbusDone != seq) erhaipower::sleepVbusPending = false;
+    if (erhaipower::sleepVbusDone != seq) {
+        erhaipower::sleepVbusPending = false;
+        erhaipower::sleepVbusApplyPending = false;
+    }
     IOLockUnlock(lock);
     return rc;
 }

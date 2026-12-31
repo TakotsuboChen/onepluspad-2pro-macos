@@ -115,7 +115,7 @@ struct OtgSource {
     // The channel to the firmware is new. Its service restarted: the boost is off and detection disabled; else only the answer in
     // flight is lost.
     void reset(bool restarted) {
-        if (restarted) { owed = ApEnable | Switch; command = 0; powered = false; wakeRestore = false; }
+        if (restarted) { owed = ApEnable | Switch; command = 0; powered = false; sleepCut = false; wakeRestore = false; }
         else if (inFlight && wanted(inFlight)) owed |= inFlight;
         inFlight = None;
         retryAt = 0;
