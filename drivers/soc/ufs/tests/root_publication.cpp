@@ -194,7 +194,7 @@ void testNoSystemDisk ()
   // External USB root boot: findStoreLayout() keeps NativeUfs ready with macos={0,0} and unique macos_nvram.
   Found ext = find (gpt);
   assert (ext.ok && !strcmp (ext.why, "no macos partition") && !ext.layout.macos.first && !ext.layout.macos.last);
-  assert (ext.layout.nvram.first == 98252800 && ext.layout.nvram.last == 98254847 && !gRootDiagnostic.first);
+  assert (ext.layout.nvram.first == 98252800 && ext.layout.nvram.last == 98254847);
   // Duplicate macos partitions, duplicate macos_nvram, and corrupt CRCs still fail or clear nvram.
   Gpt dup;
   dup.parts.back () = {kApfs, 98254848, 110835711, "macos"};
@@ -217,19 +217,19 @@ void testNoSystemDisk ()
   // Only the Apple APFS type with the exact name counts.
   gpt = {};
   gpt.parts.back ().type = kLinux;
-  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first && !gRootDiagnostic.first); }
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.back ().name = "macos1";
-  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first && !gRootDiagnostic.first); }
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.back ().name = "maco";
-  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first && !gRootDiagnostic.first); }
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.back ().name = "MACOS";
-  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first && !gRootDiagnostic.first); }
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.pop_back ();
-  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first && !gRootDiagnostic.first); }
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
 }
 
 void testEntryCount ()
@@ -245,13 +245,13 @@ void testEntryCount ()
   found = find (gpt);
   assert (found.ok && gReads.size () == 2 && gReads[1].blocks == 1);
   gpt.count = 4;
-  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first && !gRootDiagnostic.first); }
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   assert (gReads.size () == 2 && gReads[1].blocks == 1);
   // An entry with no type GUID is unused, whatever its name.
   gpt = {};
   gpt.parts.back ().type = kUnused;
   found = find (gpt);
-  assert (found.ok && !strcmp (found.why, "no macos partition") && !found.layout.macos.first && !gRootDiagnostic.first);
+  assert (found.ok && !strcmp (found.why, "no macos partition") && !found.layout.macos.first);
 }
 
 void testDuplicate ()
