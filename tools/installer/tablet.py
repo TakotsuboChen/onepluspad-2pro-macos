@@ -842,7 +842,8 @@ class TabletInstaller(main.Installer):
             # Only restore-android writes init_boot_a and vendor_boot_a: where they are not the original ones either, boot_a alone
             # is no way back to Android.
             changed = [name for name in main.TRIPLET if record['android'].get(name, record['current'][name]) != record['current'][name]]
-            returns = changed == ['boot_a'] and not (stays and esp.get('android'))
+            boot_target = self.boot_part if external else 'boot_a'
+            returns = changed == [boot_target] and not (stays and esp.get('android'))
             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
                               account=bool(self.account), table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
                               external=external, debug_channel=bool(esp.get('debug')))
@@ -855,10 +856,10 @@ class TabletInstaller(main.Installer):
                 actions += [('partition', 'erase', 'linux_rootfs'), ('partition', 'erase', 'linux_data')]
         actions += [('partition', 'flash', 'macos_nvram'), ('download', 'environment', 'macos_esp'),
                     ('download', 'assemble', MACOS_NAME), ('boot', 'files', 'macos_esp')]
-        actions.append(('boot', 'boot', 'boot_a'))
+        actions.append(('boot', 'boot', self.boot_part if external else 'boot_a'))
         original = self.table
         handlers = dict(
-            table=lambda name: self.repartition(original, new, cmd, returns),
+            table=lambda name: self.repartition(original, new, cmd, returns, self.boot_part if external else 'boot_a'),
             format=lambda name: self.format_esp(new, stays, keep),
             erase=lambda name: self.fb.run('erase', name),
             flash=lambda name: self.flash_nvram(new),
@@ -871,12 +872,12 @@ class TabletInstaller(main.Installer):
         self.run_actions(actions, handlers)
         self.finish()
 
-    def repartition(self, original, new, cmd, returns):
-        """The GPT. With RETURNS, the original boot_a is only on what that takes away: it goes back to its partition first,
-        where the next start finds it if this one stops before the new ESP holds it."""
+    def repartition(self, original, new, cmd, returns, boot_part='boot_a'):
+        """The GPT. With RETURNS, the original boot image is only on what that takes away: it goes back to its partition
+        first, where the next start finds it if this one stops before the new ESP holds it."""
         if returns:
             self.unchanged(original)
-            self.fb.flash('boot_a', self.work / 'backup/android/boot_a.img')
+            self.fb.flash(boot_part, self.work / f'backup/android/{boot_part}.img')
         self.write_table(original, new, cmd)
 
     def format_esp(self, table, stays, keep):
@@ -993,7 +994,12 @@ class TabletInstaller(main.Installer):
         sealed = hook['seal_boot_version'](target, live if whole else backup, main.AVBTOOL, self.work / 'boot-sealed.img')
         need(Path(sealed).stat().st_size == live.stat().st_size,
              f'Hooked {part} image ({Path(sealed).stat().st_size} B) differs from {part} ({live.stat().st_size} B)')
-        self.fb.flash(part, sealed)
+        try:
+            self.fb.flash(part, sealed)
+        except (ValueError, OSError):
+            if whole:
+                self.fb.flash(part, live)
+            raise
         if self.args.next_boot:
             self.channel.run('installer-device set-next-boot ' + self.args.next_boot)
 

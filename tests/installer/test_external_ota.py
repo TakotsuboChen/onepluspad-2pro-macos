@@ -560,6 +560,48 @@ class ExternalOtaTests(unittest.TestCase):
         self.assertLess(init_text.index('usb_quirks='), init_text.index('insmod /lib/modules/uas.ko'))
         self.assertIn('stabilize_usb_storage', init_text)
 
+    def test_write_boot_restores_live_on_flash_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inst = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+            inst.work = td
+            inst.boot_part = 'boot_b'
+            inst.args = mock.Mock(layout='android-macos', next_boot=None)
+            inst.board_toml = td / 'board.toml'
+            inst.gop_toml = td / 'gop.toml'
+            inst.boot_inputs = mock.Mock()
+            inst.file = lambda role: td / role
+            inst.inspect_boot = lambda _p: (True, {})
+            inst.has_esp = lambda: False
+            flashed = []
+            def fake_flash(part, path):
+                flashed.append((part, Path(path).read_bytes()))
+                if len(flashed) == 1:
+                    raise OSError('simulated flash failure')
+            inst.fb = mock.Mock(flash=fake_flash)
+            def fake_download(_src, dst):
+                Path(dst).write_bytes(b'LIVE')
+            inst.channel = mock.Mock(download=fake_download, run=mock.Mock())
+            def fake_hook(**_kw):
+                (td / 'boot-target.img').write_bytes(b'NEW!')
+            def fake_seal(_target, _ref, _avb, out):
+                Path(out).write_bytes(b'NEW!')
+                return out
+            fake_mod = {'hook_boot_image': fake_hook, 'seal_boot_version': fake_seal}
+            with mock.patch.object(tablet.runpy, 'run_path', return_value=fake_mod):
+                with self.assertRaises(OSError):
+                    inst.write_boot(False)
+            self.assertEqual(flashed, [('boot_b', b'NEW!'), ('boot_b', b'LIVE')])
+
+    def test_installer_version_tracks_release_version(self):
+        root = Path(__file__).resolve().parents[2]
+        inst_mod = __import__('runpy').run_path(str(root / 'tools/installer-build'))
+        k_default = inst_mod['installer_version'](900)
+        k_v1 = inst_mod['installer_version'](900, release_version='26.12.2')
+        k_v2 = inst_mod['installer_version'](900, release_version='26.12.3')
+        self.assertNotEqual(k_default, k_v1)
+        self.assertNotEqual(k_v1, k_v2)
+
 
 if __name__ == '__main__':
     unittest.main()
