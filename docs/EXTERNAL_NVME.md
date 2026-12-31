@@ -180,7 +180,7 @@ git push fork fix/your-topic
 - **同步保护**：`.github/workflows/sync-upstream.yml` 每 4 小时（`17 */4 * * *` UTC）同步上游并跑宿主单测。rebase 冲突或单测失败时自动暂停并开同步告警 Issue；检测到上游新正式版时只构建 `draft` 候选版并单独开待验收 Issue，绝不直接发为 `Latest`。
 - **三通道发版**：
   1. **`artifact`**：默认模式，只上传 7 天 CI 产物用于本机自测，不碰 GitHub Releases。
-  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 个资产并通过校验与隐私扫描；`prerelease` 会锁定不可变字节供志愿测试，默认更新器自动忽略。
+  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 个资产并通过校验与隐私扫描；维护者优先在 `artifact` 或 `Draft` 阶段完成冒烟验证（未公开不占号），确认需要社区测试再转为 `prerelease` 锁定不可变字节（默认更新器自动忽略）。若已公开的 `prerelease` 发现缺陷，直接跳过该版本号并在旧版顶部标注作废说明，绝不复用或原地覆写。
   3. **`promote-release.yml`**：经分级浸泡（普通修复至少 24 小时合并发版，驱动或安装改动 72 小时到 7 天，电源或引导改动 1 到 2 周）并覆盖冷启动、重载、热插拔与多轮休眠唤醒后，勾选 `confirm_soak` 并通过 `release` 环境审批，核对 7/7 SHA-256 与 Sigstore 验签再转正为 `Latest`，全程不覆写资产。
 - **坏版处理**：已发布正式版出现严重问题时，先改为 `Pre-release` 摘掉 `Latest`，在正文顶部写明故障与回滚方法，再用最小改动发更高版本号的新版。
 - **云端构建**：全部跑在 `ubuntu-latest`，复用上游未改动组件，在 `ghcr.io/yzddmr6/erhai-macos-build` 容器里重编 6 个原生 kext（`NativeUfs`、`NativeRamBlock`、`ErhaiPower`、`Sm8750UsbHost`、`Sm8750XhciHost`、`ErhaiUsbDiskProxy`），再组装 `installer.img`。
