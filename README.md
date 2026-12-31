@@ -2,7 +2,7 @@
 > [!IMPORTANT]
 > # onepluspad-2pro-macos-ext
 >
-> 基于 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 维护的个人修改版。目前提供外置 USB-C NVMe 启动和断电休眠。已有 `macos_esp` 分区时保留内置 Android 数据，原厂新机首次安装需新建引导分区并清空一次 Android 数据。
+> 基于 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 维护的修改版，用来放上游不收的改动。目前有外置 USB-C NVMe 启动和断电休眠。已有 `macos_esp` 分区时保留内置 Android 数据，原厂新机首次安装需新建引导分区并清空一次 Android 数据。
 >
 > [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 >
@@ -17,7 +17,7 @@
 >
 > - **完整说明**：**[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)**，包含硬件准备、安装更新、回滚与源码构建。
 > - **分支与发版**：`main` 和 `dev` 原样镜像上游；默认分支为 `external-usb-nvme`。日常使用请下载 Releases，后续版本采用 `vYY.MM.REV` 编号并开启不可变发布。提非外置启动 PR 请从 `origin/dev` 切出。
-> - **问题反馈**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动，本分支相关问题请提到[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)。
+> - **问题与 PR**：通用修复请优先提给上游；上游明确不收的改动欢迎提到本分支，本分支相关问题请提交到[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)。
 
 ---
 

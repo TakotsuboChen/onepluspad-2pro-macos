@@ -2,7 +2,7 @@
 > [!IMPORTANT]
 > # onepluspad-2pro-macos-ext
 >
-> A personal fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos). It currently adds external USB-C NVMe booting and VBUS-cut sleep. Internal Android data is kept when `macos_esp` already exists; stock tablets wipe Android data once to create the boot partitions.
+> A fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) for changes upstream does not take. It currently has external USB-C NVMe booting and VBUS-cut sleep. Internal Android data is kept when `macos_esp` already exists; stock tablets wipe Android data once to create the boot partitions.
 >
 > [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 >
@@ -17,7 +17,7 @@
 >
 > - **Full guide**: **[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)** for hardware, install/OTA, rollback, and source builds.
 > - **Branches & releases**: `main` and `dev` mirror upstream verbatim; the default branch is `external-usb-nvme`. Use GitHub Releases for daily installs. Future releases use `vYY.MM.REV` with Immutable Releases enabled. Open non-external upstream PRs from `origin/dev`.
-> - **Issues**: Upstream declined external-drive booting in [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047). File issues for this branch in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues).
+> - **Issues & PRs**: Send general fixes upstream first. Changes upstream declines are welcome here, and issues for this branch belong in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues).
 
 ---
 
