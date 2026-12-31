@@ -52,7 +52,7 @@ def build_gpt(path: Path, parts, sector=512, total_sectors=1024):
 
 class ExternalOtaTests(unittest.TestCase):
     def test_fork_urls_and_official_releases_only(self):
-        fork = 'TakotsuboChen/onepluspad-2pro-macos-external-nvme'
+        fork = 'TakotsuboChen/onepluspad-2pro-macos-ext'
         self.assertIn(fork, tablet.RELEASES_API)
         prebuilt = runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))
         self.assertIn(fork, prebuilt['DEFAULT_RELEASE_BASE'])
@@ -63,10 +63,11 @@ class ExternalOtaTests(unittest.TestCase):
         def rel(tag, pre=False, draft=False):
             return dict(tag_name=tag, prerelease=pre, draft=draft,
                         assets=[dict(name=n, browser_download_url=f'https://x/{tag}/{n}') for n in both])
-        entries = [rel('v1.2.0', pre=True), rel('v1.1.0', draft=True), rel('v1.0.1')]
+        entries = [rel('v26.12.2', pre=True), rel('v26.12.3', draft=True), rel('v26.12.1'), rel('v1.1.0')]
         with mock.patch.object(tablet.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(entries).encode())):
             got = tablet.latest_release()
-        self.assertEqual(got['version'], '1.0.1')
+        self.assertEqual(got['version'], '26.12.1')
+        self.assertIsNone(tablet.parse_version('v1.1.0-ext.1'))
 
     def test_parse_gpt_apfs_and_crc_check(self):
         with tempfile.TemporaryDirectory() as tmp:

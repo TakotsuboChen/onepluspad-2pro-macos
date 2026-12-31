@@ -4,7 +4,7 @@
 本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的**薄补丁栈软分叉（Soft Fork）**，目标是让一加平板 2 Pro / OPPO Pad 4 Pro / OnePlus Pad 3 从外置 USB-C NVMe 固态硬盘原生运行 macOS（**已有 `macos_esp` + `macos_nvram` 时完整保留内置 Android 数据与分区布局；纯原厂新机首次安装需收缩 `userdata` 创建这两个引导分区并清空一次 Android 数据**，确认页会明确列出），并保持与上游一致的安装、OTA 更新与恢复体验。
 
 > **重要提示**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 中明确说明不收录外置硬盘启动（以免维护两套安装与恢复路径）。  
-> **所有与外置 USB-C NVMe 启动、断电休眠或本分支更新器相关的问题，请在[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/issues) 提交，不要提交到上游官方仓库。**
+> **所有与本扩展分支（外置 USB-C NVMe 启动、断电休眠、更新器等）相关的问题，请在[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) 提交，不要提交到上游官方仓库。**
 
 ---
 
@@ -54,7 +54,7 @@
 
 ### 2. 首次启动 / 进入安装环境
 
-1. 从本仓库 [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme/releases) 下载 `installer.img`；
+1. 从本仓库 [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) 下载 `installer.img`；
 2. 按上游 [`docs/INSTALL.md`](INSTALL.md#启动安装环境) 的步骤进入 `fastboot` 并临时启动 `installer.img`（`fastboot boot installer.img`）；
 3. 进入触控欢迎页后，**拔掉电脑数据线并插上外置 USB-C NVMe 硬盘盒**；安装环境会自动退出 gadget 切回 Host 模式，并在约 1.5–2 秒内自动刷新显示 **`外置 USB 安装`** 主按钮（若暂未出现请等待硬盘盒完成枚举）；
 4. 点击 **`外置 USB 安装`** 并核对确认页提示：已有 `macos_esp` + `macos_nvram` 的平板仅清空外置盘并保留内置 Android 数据；纯原厂新机（无 `macos_esp`）会同时列出清空一次 Android 数据；**切勿误选右侧 `开始`（内置 UFS 全新安装）**。
@@ -68,8 +68,8 @@
 ### 1. 拉取分支
 
 ```bash
-git clone -b external-usb-nvme https://github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme.git
-cd onepluspad-2pro-macos-external-nvme
+git clone -b external-usb-nvme https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext.git
+cd onepluspad-2pro-macos-ext
 ```
 
 ### 2. 写入外置 USB-C NVMe 系统盘
@@ -141,12 +141,19 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 - **待机掉电**：51 分钟短测 `65% -> 65%`（**`0%`**）；**整夜 `35,306 s`（`9 小时 48 分钟`）实测 `62% -> 61%`（仅掉 `1%`，约 `0.10%/h`；即便按 `±1%` 电量计量化误差上界 `2%` 计，亦仅 `0.20%/h`）**。
 - **连续 6/6 轮休眠/唤醒（含自动 `Idle Sleep` `597 s` 与二次连睡 `rebind #6`）**：累计深睡 `39,497.079 s`（`10.97 h`），`suspends 6 (aborted 0)`、`driver cancels 0`，`cxsd 99.83% / ddr 99.86% / apss 99.90%`，`enqueued 12,093 == replayed 12,093`，累计读 `10.93 GB` / 写 `1.91 GB` 全 `0 err / 0 retry`。
 
+### `013d5961`（`keep-xhci` + `nub::joinPMtree` + `0x13 pre-sync`）唤醒死锁修复实测
+
+为消除 VBUS 断电 `s2idle` 唤醒时偶发的 `30 s` `pm=1` AB-BA 死锁（以及 `IOPMrootDomain` 双父边引发的看门狗复位与 `0x14` 竞态取消），后续版本引入 `Sm8750UsbHostNub::joinPMtree()` 重定向电源树、`keep-xhci` 保留控制器电源上下文并在 `PMRD 0x13` 预刷盘：
+
+- **4/4 轮连续实测（`aborted 0`，零重启 zero panic）**：`total 133,138 ms`，`cxsd 132.510 s / ddr 132.538 s`（**`99.53%`** 深度睡眠），`0x13 pre-sync` 4/4 轮均 **`5 ms`**。
+- **唤醒耗时与零错误**：Wake #1–#4 分别为 `3.439 s` / `3.420 s` / **`0.324 s`**（未踩冷页时秒开）/ `3.093 s`，`timed out` **`0` 次**；`ProxyStats` `rebinds=4`，`enqueued 10,436 == replayed 10,436`，`inFlight=0`，`completeErr/replayErr/submitErr/syncTimeouts=0`。
+
 ### 已知限制
 
 1. **吞吐上限为 USB 3.2 Gen 1（5 Gbps）**：受控制器信号稳定性与上游 `force_gen1` 约束，顺序读写低于内置 UFS，日常桌面开发与网页浏览流畅。
-2. **硬盘盒兼容性**：若使用会强制进入私有深度休眠且无法唤醒的桥接固件，可能导致唤醒重枚举超时或拒绝重挂。
-3. **当前已验证自动 `Idle Sleep` 与连续 6 轮休眠**：含 1 次 `Idle Sleep` (`597 s`) + 5 次 `Software Sleep`（含整夜 `9h48m` 与醒后二次连睡 `rebind #6`），零 panic / 零错误。
-4. **版本号规则**：`ErhaiStatus` 与安装器仅接受纯净三段式 `vMAJOR.MINOR.PATCH`；本分支没发布热修时与上游同号，若提前发布热修占号，则下次跟进上游时自动顺延 patch 位并在 Release Notes 中标明上游基线。
+2. **硬盘盒兼容性**：若使用会强制进入私有深度休眠且无法唤醒的桥接固件，可能导致唤醒重枚举超时或拒绝重挂；RTL9210 桥接芯片已启用 `usb-storage.quirks=0bda:9210:u` 强制 BOT 模式以提升稳定性。
+3. **当前已验证自动 `Idle Sleep` 与连续多轮休眠**：零 panic / 零错误；仍建议跨不同硬盘盒主控持续回归反馈。
+4. **版本号规则（`vYY.MM.REV` + Immutable Releases）**：`ErhaiStatus` 与安装器仅接受纯净三段式 `vMAJOR.MINOR.PATCH` 且忽略 `prerelease`。自 `v1.1.0` 之后，本仓库切换为**独立无前导零 CalVer `vYY.MM.REV`**（如 `v26.12.1` → `v27.1.1`，避免与上游 `v1.x` 撞车并 100% 兼容现有三段式客户端），在 Release 标题与 `prebuilt-manifest.json` 中显式双标上游基线（`upstream_tag`）。历史 `v1.0.1` / `v1.1.0` 永久保留不删改；启用 GitHub **Immutable Releases** 后，新发布的 Tag 与资产不可覆写。
 
 ---
 
@@ -168,10 +175,15 @@ git push fork fix/your-topic
 
 ---
 
-## 自动同步机制
+## 自动同步与发布纪律（Immutable Releases + 三通道浸泡）
 
-`.github/workflows/sync-upstream.yml` 每天定时（`03:17 UTC` / `11:17 CST`）同步上游并执行外置 NVMe 宿主单测；若 rebase 产生冲突或单测失败，会**自动暂停并创建 Issue 提醒**，绝不强推或发布损坏版本。  
-云端全自动构建与 Release 流水线（`release-prebuilt.yml`）全程运行在 `ubuntu-latest`（无需 `macos-26`、无需 KDK、无需私有 Apple SDK）：复用上游官方 Release 的未改组件、在 `ghcr.io/yzddmr6/erhai-macos-build` 容器内以纯开源头文件重编 `storage` / `usb` / `power` 3 组共 16 个 `.o`（已实测与本地 KDK 构建逐字节一致），并从纯开源依赖组装 `installer.img` 与执行 `verify_clean_prebuilt()` 与隐私扫描门禁。
+- **同步断路保护（`.github/workflows/sync-upstream.yml`）**：每天定时（`03:17 UTC` / `11:17 CST`）同步上游并执行宿主单测；若 rebase 产生冲突或单测失败会暂停并开 Issue 提醒；检测到上游新正式版时**绝不自动发布 `Latest`**，仅触发 `release-prebuilt.yml` 的 **`draft`** 模式构建候选并开 Issue 提醒维护者真机验收。
+- **三通道构建与审批转正**：
+  1. **`artifact`（默认）**：仅上传 7 天 CI Artifact，供本机自测，零影响线上用户；
+  2. **`draft` / `prerelease`**：先建 Draft 上传全部 7 资产并通过 `verify_clean_prebuilt()` + 隐私扫描；`prerelease` 模式下锁定不可变字节供志愿测试者自愿验证（默认 OTA 更新器忽略 `prerelease`）；
+  3. **`promote-release.yml`（受 `release` Environment 审批保护）**：完成分级浸泡（普通修复 ≥ 24h 聚合，驱动/安装 ≥ 72h–7d 且遇 blocker 归零计时，电源/引导 ≥ 1–2 周并覆盖冷启动、重载、热插拔、多轮休眠唤醒）并勾选 `confirm_soak` 后，校对 7/7 SHA-256 摘要，再执行 `--prerelease=false --latest`（**零 `--clobber` 原地覆写**）。
+- **坏版应急 SOP**：一旦已发布正式版发现严重回归，严禁原地覆写或复用 Tag；先将其改回 `Pre-release`（摘掉 `Latest` 停止更新器命中），在正文顶置 `WARNING: BROKEN / YANKED` 与回滚步骤，再以最小 Diff 发布更高 `REV` 的修复版。
+- 云端构建全程运行在 `ubuntu-latest`（无需 `macos-26`、无需 KDK、无需私有 Apple SDK）：复用上游官方 Release 未改组件、在 `ghcr.io/yzddmr6/erhai-macos-build` 容器内以纯开源头文件重编 `storage` / `usb` / `power` 3 组共 16 个 `.o`，并从纯开源依赖组装 `installer.img`。
 
 ---
 

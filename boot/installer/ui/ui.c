@@ -25,7 +25,7 @@
 #define C_AMBER 0xF5B971
 #define C_PRESSED 0xC9CED8
 
-#define REPO_URL "github.com/TakotsuboChen/onepluspad-2pro-macos-external-nvme"
+#define REPO_URL "github.com/TakotsuboChen/onepluspad-2pro-macos-ext"
 #define LINUX_URL "github.com/yzddmr6/onepluspad-2pro-mainline"
 
 /* ---- text ---- */
