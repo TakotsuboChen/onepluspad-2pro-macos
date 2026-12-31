@@ -215,7 +215,7 @@ def main():
     for group in ('power', 'storage', 'usb'):
         if group in dvers:
             drvs[group] = dvers[group]
-    comps['installer'] = inst_mod['installer_version'](900)
+    comps['installer'] = inst_mod['installer_version'](900, release_version=version)
     for role, filename in pb['ARCHIVE_NAMES'].items():
         path = dist / filename
         manifest['archives'][role] = {
@@ -235,7 +235,28 @@ def main():
     env = dict(os.environ, ERHAI_PULL_IMAGE='1', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.version', GIT_CONFIG_VALUE_0='HTTP/1.1')
     inst_out = work / 'ram-installer'
     subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs,
-                    '--output', inst_out, '--prebuilt-sums', dist / 'PREBUILT-SHA256SUMS'], check=True, env=env)
+                    '--output', inst_out, '--prebuilt-sums', dist / 'PREBUILT-SHA256SUMS',
+                    '--release-version', version], check=True, env=env)
+    initramfs_img = inst_out / 'esp/initramfs.img'
+    if initramfs_img.is_file():
+        with tempfile.TemporaryDirectory() as check_dir:
+            subprocess.run(
+                ['sh', '-eu', '-c', 'xz -dc "$1" | (cd "$2" && cpio -id --quiet opt/erhai/release.json etc/erhai-installer.json opt/erhai/src/VERSION)',
+                 '_', str(initramfs_img), check_dir],
+                check=True,
+            )
+            rel_j = json.loads((Path(check_dir) / 'opt/erhai/release.json').read_text())
+            inst_j = json.loads((Path(check_dir) / 'etc/erhai-installer.json').read_text())
+            src_ver = (Path(check_dir) / 'opt/erhai/src/VERSION').read_text().strip()
+            expected_base = f'{pb["DEFAULT_RELEASE_BASE"]}/v{version}'
+            if (rel_j.get('version') != version or rel_j.get('assets') != expected_base
+                    or inst_j.get('version') != version or inst_j.get('url') != f'{expected_base}/installer.img'
+                    or src_ver != version):
+                raise SystemExit(
+                    f'Installer version mismatch for {version}: release.json={rel_j}, '
+                    f'erhai-installer.json={inst_j}, src/VERSION={src_ver!r}'
+                )
+            print(f'installer version check: {version} PRESENT in release.json, erhai-installer.json, src/VERSION')
     ui_bin = inst_out / 'ui/erhai-installer-ui'
     if ui_bin.is_file():
         blob = ui_bin.read_bytes()

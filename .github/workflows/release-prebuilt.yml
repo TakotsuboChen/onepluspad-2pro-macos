@@ -257,6 +257,22 @@ jobs:
           print(calver[-1][1] if calver else 'v1.1.0')
           PY
           )
+          UPSTREAM_SHA=$(python3 - <<'PY'
+          import json, os, subprocess
+          tag = os.environ['UPSTREAM_TAG']
+          try:
+              ref = json.loads(subprocess.check_output(
+                  ['gh', 'api', f'repos/yzddmr6/onepluspad-2pro-macos/git/ref/tags/{tag}'], text=True))
+              obj = ref['object']
+              if obj.get('type') == 'tag':
+                  obj = json.loads(subprocess.check_output(
+                      ['gh', 'api', f"repos/yzddmr6/onepluspad-2pro-macos/git/tags/{obj['sha']}"], text=True))['object']
+              print(obj['sha'][:8])
+          except Exception:
+              print('')
+          PY
+          )
+          COMPARE_BASE="${UPSTREAM_SHA:-$PREV_TAG}"
           SUMS=$(cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS")
           SUMS_SHA=$(sha256sum "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS" | awk '{print $1}')
           if [ "$MODE" = "prerelease" ]; then
@@ -301,7 +317,7 @@ jobs:
 
           </details>
 
-          **Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}
+          **Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${COMPARE_BASE}...${TAG}
           EOF
           )
           # Always create as Draft first so all 7 assets upload cleanly before locking under Immutable Releases.

@@ -111,6 +111,17 @@ jobs:
             gh release edit "$TAG" --draft=false --prerelease
             echo "Locked Draft $TAG as immutable pre-release."
           fi
-          gh release verify "$TAG" || echo "Note: release attestation check skipped or unavailable for this tag."
+          VERIFIED=0
+          for attempt in 1 2 3; do
+            if gh release verify "$TAG"; then
+              VERIFIED=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$VERIFIED" != "1" ]; then
+            echo "Release attestation verification failed for $TAG; refusing to promote."
+            exit 1
+          fi
           gh release edit "$TAG" --prerelease=false --latest
           echo "Promoted $TAG to Latest stable release (zero asset clobber)."
