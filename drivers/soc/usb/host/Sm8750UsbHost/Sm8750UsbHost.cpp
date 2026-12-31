@@ -828,6 +828,7 @@ IOService *gUsbHostSelf = nullptr;
 IOService *gDiskProxy = nullptr;
 bool (*gDiskProxyReady)(void) = nullptr;
 void (*gDiskProxyPrepare)(void) = nullptr;
+volatile bool gPreSyncFailed = false;
 bool gVbusWakeFailed = false;
 volatile uint8_t gProxyStep = 0;
 using ProxyDiagFn = void (*)(uint32_t *state, uint32_t *inFlight, uint32_t *queued,
@@ -1430,9 +1431,13 @@ void portThread(IOService *self)
       if (vbusMode) {
         bool hostSuspended = false;
         if (!gDiskProxyReady() && gDiskProxyPrepare) {
-          gDiskProxyPrepare();
-          const uint64_t waitEnd = nowMs() + 10000;
-          while (!gDiskProxyReady() && nowMs() < waitEnd) IOSleep(10);
+          if (keepXhciPmMode() && __atomic_exchange_n(&gPreSyncFailed, false, __ATOMIC_ACQ_REL)) {
+            note("vbus-sleep off: skipping 10 s wait (0x13 pre-sync already failed)");
+          } else {
+            gDiskProxyPrepare();
+            const uint64_t waitEnd = nowMs() + 10000;
+            while (!gDiskProxyReady() && nowMs() < waitEnd) IOSleep(10);
+          }
         }
         if (!gDiskProxyReady()) {
           traceLiveStep(52);
@@ -1593,6 +1598,7 @@ class Sm8750UsbHost : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
@@ -1736,6 +1742,10 @@ bool Sm8750UsbHost::start(IOService *provider)
   }
   thread_deallocate(t);
   sm8750power::join(this);
+  if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+    const IOReturn irc = root->registerInterestedDriver(this);
+    note("power: registerInterestedDriver(IOPMrootDomain) = %#x (for 0x13 pre-sync)", irc);
+  }
   uint32_t wdSec = 0;
   if (PE_parse_boot_argn("erhai-usb-sleep-wd", &wdSec, sizeof wdSec) && wdSec >= 5 && wdSec <= 120) {
     gSleepWdSec = wdSec;
@@ -1784,6 +1794,7 @@ bool Sm8750UsbHost::start(IOService *provider)
     gSleepWdNotifier = registerSleepWakeInterest(
         [](void *, void *, UInt32 type, IOService *, void *, vm_size_t) -> IOReturn {
           if (type == kIOMessageSystemWillSleep) {
+            __atomic_store_n(&gPreSyncFailed, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gPmStage, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gWdPhase, 1u, __ATOMIC_RELEASE);
             armSleepWd();
@@ -1818,6 +1829,55 @@ bool Sm8750UsbHost::usbPublished(void *self, void *, IOService *usb, IONotifier 
 }
 
 // The display lets go of the port's PHY before the system sleeps; an active host session suspends in U3 via CSS/CRS.
+// Runs at trace point 0x13 (OurChangeNotifyInterestedDriversWillChange): after 0x12's
+// disk_sync_callout finishes, and strictly BEFORE 0x14 powers off AppleUSB30XHCIPort.
+// Keeps ErhaiUsbDiskProxy single-parented on IOSCSIPeripheralDeviceType00 while ensuring
+// SYNCHRONIZE CACHE + identity snapshot + freeze complete before the USB port disconnects.
+IOReturn Sm8750UsbHost::powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice)
+{
+  IOPMrootDomain *root = IOService::getPMRootDomain();
+  if (!root || whatDevice != root) return kIOPMAckImplied;
+  if ((capabilities & kIOPMSleepCapability) == 0 || (capabilities & kIOPMPowerOn) != 0) return kIOPMAckImplied;
+  if (!gLive.active || !vbusSleepMode() || !keepXhciPmMode() || !gDiskProxyReady || !gDiskProxyPrepare) return kIOPMAckImplied;
+  if (gAppleXhci && hasRootPowerParent(gAppleXhci)) return kIOPMAckImplied;
+  __atomic_store_n(&gPreSyncFailed, false, __ATOMIC_RELEASE);
+  if (gDiskProxyReady()) {
+    note("vbus-sleep pre-sync (0x13): disk proxy already synced (state=%lu)", stateNumber);
+    return kIOPMAckImplied;
+  }
+  const uint64_t t0 = nowMs();
+  const uint64_t waitEnd = t0 + 6000u;
+  bool sawBusy = false;
+  gDiskProxyPrepare();
+  while (!gDiskProxyReady() && nowMs() < waitEnd) {
+    if (gProxyDiagFn) {
+      uint32_t pSt = 0xfe, pInf = 0, pQ = 0, pAsl = 0, pPm = 0, pBack = 0, pLog = 0, pReb = 0, pExtra = 0;
+      int32_t sRc = 0x7fffffff;
+      const char *rej = nullptr;
+      gProxyDiagFn(&pSt, &pInf, &pQ, &pAsl, &pPm, &pBack, &sRc, &pLog, &pReb, &rej, &pExtra);
+      const uint8_t ps = __atomic_load_n(&gProxyStep, __ATOMIC_ACQUIRE);
+      if (pSt != 0u || ps >= 2u || sRc == 0x7fffffff) sawBusy = true;
+      else if (sawBusy && pSt == 0u && sRc != 0 && sRc != 0x7fffffff) {
+        note("vbus-sleep pre-sync (0x13): proxy rolled back to Online (sRc=%#x) after %llu ms",
+             sRc, (unsigned long long)(nowMs() - t0));
+        break;
+      }
+    }
+    IOSleep(2);
+  }
+  if (gDiskProxyReady()) {
+    note("vbus-sleep pre-sync (0x13): disk proxy synced in %llu ms (state=%lu)",
+         (unsigned long long)(nowMs() - t0), stateNumber);
+    __atomic_store_n(&gPreSyncFailed, false, __ATOMIC_RELEASE);
+  } else {
+    __atomic_store_n(&gPreSyncFailed, true, __ATOMIC_RELEASE);
+    note("vbus-sleep pre-sync (0x13): disk proxy NOT synced after %llu ms; cancelling sleep",
+         (unsigned long long)(nowMs() - t0));
+    sm8750power::cancelSystemSleep("Sm8750UsbHost", "0x13 pre-sync disk proxy failed");
+  }
+  return kIOPMAckImplied;
+}
+
 IOReturn Sm8750UsbHost::setPowerState(unsigned long state, IOService *)
 {
   constexpr IOReturn kWorstUs = 30000000;
