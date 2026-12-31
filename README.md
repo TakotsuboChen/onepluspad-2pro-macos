@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # onepluspad-2pro-macos-ext
 
-[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的非官方社区分支，默认分支为 `external-usb-nvme`，提供外置 USB-C NVMe 启动与断电休眠。与上游无隶属关系；`main` 和 `dev` 原样镜像上游。
+[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的非官方社区分支，默认分支为 `ext`，提供外置 USB-C NVMe 启动与断电休眠。与上游无隶属关系；`main` 和 `dev` 原样镜像上游。
 
 [![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
 

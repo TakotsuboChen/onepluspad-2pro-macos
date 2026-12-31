@@ -31,7 +31,7 @@ jobs:
           persist-credentials: true
           token: ${{ secrets.SYNC_TOKEN || github.token }}
 
-      - name: Fetch upstream, mirror main/dev, rebase external-usb-nvme, and run host tests
+      - name: Fetch upstream, mirror main/dev, rebase ext, and run host tests
         id: sync
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
@@ -39,7 +39,7 @@ jobs:
           HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
           UPSTREAM_REPO: yzddmr6/onepluspad-2pro-macos
           UPSTREAM_URL: https://github.com/yzddmr6/onepluspad-2pro-macos.git
-          TARGET_BRANCH: external-usb-nvme
+          TARGET_BRANCH: ext
           ISSUE_TITLE: '上游同步待处理 (Upstream sync needs attention)'
         run: |
           set -euo pipefail
@@ -103,7 +103,7 @@ jobs:
           UP_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases" --jq '[.[] | select((.draft|not) and (.prerelease|not)) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0].tag_name // empty')
           echo "Latest official upstream release: ${UP_TAG:-none}"
 
-          # 3. Rebase external-usb-nvme onto upstream/main when behind.
+          # 3. Rebase ext onto upstream/main when behind.
           git checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
           if ! git merge-base --is-ancestor "$UPSTREAM_MAIN" "$OLD_EXT"; then
             if ! out=$(git rebase "$UPSTREAM_MAIN" 2>&1); then

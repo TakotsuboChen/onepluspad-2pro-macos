@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # onepluspad-2pro-macos-ext
 
-Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) (default branch: `external-usb-nvme`), adding external USB-C NVMe boot and VBUS-cut sleep. Not affiliated with upstream; `main` and `dev` mirror upstream verbatim.
+Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) (default branch: `ext`), adding external USB-C NVMe boot and VBUS-cut sleep. Not affiliated with upstream; `main` and `dev` mirror upstream verbatim.
 
 [![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
 

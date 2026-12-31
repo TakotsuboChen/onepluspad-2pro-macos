@@ -17,7 +17,7 @@
 
 ## 与上游内置 UFS 版的对比
 
-| 维度 | 上游 `yzddmr6/onepluspad-2pro-macos` | 本分支 `external-usb-nvme` |
+| 维度 | 上游 `yzddmr6/onepluspad-2pro-macos` | 本分支 `ext` |
 | :--- | :--- | :--- |
 | **macOS 系统盘位置** | 内置 UFS `macos` 分区 | 外置 USB-C NVMe 整盘（512 B 扇区 GPT） |
 | **是否改动内置 Android 数据** | 全新安装需重分区并清空 | 已有 `macos_esp` 时完整保留；纯原厂新机首次切分 `macos_esp`/`macos_nvram` 会清空一次 Android 数据 |
@@ -67,7 +67,7 @@
 ### 1. 拉取分支
 
 ```bash
-git clone -b external-usb-nvme https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext.git
+git clone https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext.git
 cd onepluspad-2pro-macos-ext
 ```
 
@@ -159,8 +159,8 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 ## 分支拓扑与给上游提 PR（完全隔离）
 
 - **`main` / `dev`**：与上游 `yzddmr6/onepluspad-2pro-macos` 严格快进同步，**不包含任何自定义提交**。
-- **`external-usb-nvme`**：默认发布分支，仅叠加外置启动补丁栈与本仓库自动化配置。
-- **给上游提交非外置启动功能 PR**：永远从 **`origin/dev`** 切出干净分支，不要从 `external-usb-nvme` 切：
+- **`ext`**：默认发布分支，仅叠加外置启动补丁栈与本仓库自动化配置。
+- **给上游提交非外置启动功能 PR**：永远从 **`origin/dev`** 切出干净分支，不要从 `ext` 切：
 
 ```bash
 git fetch origin
