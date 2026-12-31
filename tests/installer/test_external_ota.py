@@ -436,9 +436,10 @@ class ExternalOtaTests(unittest.TestCase):
             with mock.patch('subprocess.run'):
                 bs_tablet['boot_files'](fake_build, td, td / 'd.json', td / 'i.json', td / 's.img', td / 't.tc',
                                         td / 'p.img', {'main': {'volumes': [{'role': 1, 'uuid': 'U'}]}}, td / 'out',
-                                        extra_boot_args=bs_tablet['EXTERNAL_BOOT_ARGS'])
+                                        'OnePlus Pad 2 Pro', extra_boot_args=bs_tablet['EXTERNAL_BOOT_ARGS'])
                 bs_tablet['boot_files'](fake_build, td, td / 'd.json', td / 'i.json', td / 's.img', td / 't.tc',
-                                        td / 'p.img', {'main': {'volumes': [{'role': 1, 'uuid': 'U'}]}}, td / 'out')
+                                        td / 'p.img', {'main': {'volumes': [{'role': 1, 'uuid': 'U'}]}}, td / 'out',
+                                        'OnePlus Pad 2 Pro')
             self.assertEqual(captured, [bs_tablet['EXTERNAL_BOOT_ARGS'], ()])
 
     def test_refresh_external_usb_updates_welcome_only_when_idle(self):
