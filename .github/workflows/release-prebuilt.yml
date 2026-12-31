@@ -162,7 +162,7 @@ jobs:
 
   build-erhaistatus:
     needs: plan
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     env:
       ERHAISTATUS_EXT_COMMIT: c413b3fb2907e44ce908a06d306d1839172ea322
