@@ -227,6 +227,7 @@ jobs:
           UPSTREAM_TAG: ${{ inputs.upstream_tag }}
           MODE: ${{ needs.plan.outputs.mode }}
           COMMIT: ${{ needs.plan.outputs.commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -234,17 +235,73 @@ jobs:
             exit 1
           fi
           TARGET_SHA=$(git rev-parse HEAD)
+          PREV_TAG=$(python3 - <<'PY'
+          import json, os, re, subprocess
+          raw = subprocess.check_output(
+              ['gh', 'api', '--paginate', '--slurp', f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100"],
+              text=True,
+          )
+          cur = os.environ['TAG']
+          calver = []
+          for page in json.loads(raw):
+              for rel in page if isinstance(page, list) else ():
+                  if not isinstance(rel, dict) or rel.get('draft'):
+                      continue
+                  t = rel.get('tag_name') or ''
+                  if t == cur:
+                      continue
+                  m = re.fullmatch(r'v([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', t)
+                  if m and int(m.group(1)) >= 26:
+                      calver.append((tuple(int(x) for x in m.groups()), t))
+          calver.sort()
+          print(calver[-1][1] if calver else 'v1.1.0')
+          PY
+          )
           SUMS=$(cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS")
+          SUMS_SHA=$(sha256sum "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS" | awk '{print $1}')
+          if [ "$MODE" = "prerelease" ]; then
+            NOTICE=$'> [!WARNING]\n> 预发布测试版，仅供测试与问题反馈。日常使用请停留在最新正式版。'
+          else
+            NOTICE=$'> [!NOTE]\n> 草稿构建，尚未公开发布。完成验收后请运行 `promote-release.yml` 转为正式版。'
+          fi
           NOTES=$(cat <<EOF
-          基于上游 \`${UPSTREAM_TAG}\` 的预编译候选版，对应提交 \`${COMMIT}\`。
+          ${NOTICE}
 
-          - 版本使用 \`vYY.M.REV\`，独立于上游编号，兼容现有更新器。
-          - 本仓库已启用不可变发布，发布后不能原地覆写资产；完成真机验证后请运行 \`promote-release.yml\` 转为正式版。
+          基于上游 \`${UPSTREAM_TAG}\` 的构建，版本编号采用 \`vYY.M.REV\`。本仓库已启用不可变发布，标签与资产发布后不会原地覆写。
 
-          ### SHA-256
+          ### 变更摘要
+
+          - 请在此补充面向用户的改动说明与已知问题。
+
+          ### 参与测试与反馈
+
+          请在[本仓库提交 Issue](https://github.com/${GITHUB_REPOSITORY}/issues/new?title=%5B${TAG}%5D+) 并附上以下信息，提交前请删除序列号：
+
+          - 平板型号与 macOS 版本
+          - 当前 Android 槽位，如 \`_a\` 或 \`_b\`
+          - 硬盘盒主控型号与实际连接速率
+          - 测试结果或复现步骤
+          - 有条件时附上 \`dmesg\` 或安装器日志
+
+          ### 校验
+
+          快速校验：\`gh release verify ${TAG} -R ${GITHUB_REPOSITORY}\`
+
+          <details>
+          <summary>SHA-256 校验值与构建信息</summary>
+
+          构建提交 \`${COMMIT}\` · [工作流记录](${RUN_URL})
+
           \`\`\`text
           ${SUMS}
+          ${SUMS_SHA}  PREBUILT-SHA256SUMS
           \`\`\`
+
+          Linux 使用 \`sha256sum -c PREBUILT-SHA256SUMS --ignore-missing\`；macOS 使用 \`shasum -a 256 -c PREBUILT-SHA256SUMS\`；Windows PowerShell 核对 \`Get-FileHash\` 输出时需去掉 GitHub 界面显示的 \`sha256:\` 前缀。
+
+          </details>
+
+          **Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}
           EOF
           )
           # Always create as Draft first so all 7 assets upload cleanly before locking under Immutable Releases.

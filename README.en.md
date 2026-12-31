@@ -1,23 +1,21 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-> [!IMPORTANT]
-> # onepluspad-2pro-macos-ext
->
-> A community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos), currently providing external USB-C NVMe booting and VBUS-cut sleep. If a feature or change falls outside upstream's scope, feel free to submit it here. Internal Android data is kept when `macos_esp` already exists; stock tablets wipe Android data once to create the boot partitions.
->
-> [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
->
-> | Feature | Upstream Internal UFS | This Branch |
-> | :--- | :--- | :--- |
-> | **Internal UFS usage** | Tens to hundreds of GiB | **`1.01 GiB`** only: `1 GiB` `macos_esp` + `8 MiB` `macos_nvram`, no internal `macos` partition |
-> | **System disk** | Internal UFS `macos` partition | External USB-C NVMe whole disk, ~`13 GiB` used for the system |
-> | **Internal Android data** | Wiped on initial repartition | Preserved when `macos_esp` exists; wiped once on stock tablets |
-> | **Deep sleep** | ~2% / overnight | Cuts 5 V VBUS; 9h48m overnight used `1%` with `99.86%` DDR residency |
-> | **Link speed** | Internal UFS, ~4.35 GB/s | USB 3.2 Gen 1, 5 Gbps |
-> | **OTA updates** | `ErhaiStatus` → Boot Menu → `installer.img` | Same flow, pointed at this repository's Releases |
->
-> - **Full guide**: **[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)** for hardware, install/OTA, rollback, and source builds.
-> - **Branches & releases**: `main` and `dev` mirror upstream verbatim; the default branch is `external-usb-nvme`. Use GitHub Releases for daily installs. Future releases use `vYY.M.REV` with Immutable Releases enabled. Open non-external upstream PRs from `origin/dev`.
-> - **Contributing & issues**: General fixes should go upstream first. Changes outside upstream's scope are welcome here, and issues for this fork belong in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues).
+# onepluspad-2pro-macos-ext
+
+Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) (default branch: `external-usb-nvme`), adding external USB-C NVMe boot and VBUS-cut sleep. Not affiliated with upstream; `main` and `dev` mirror upstream verbatim.
+
+[![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
+
+| Item | Upstream Internal UFS | This Fork |
+| :--- | :--- | :--- |
+| Internal UFS usage | Tens to hundreds of GiB | `1.01 GiB`, boot and NVRAM only |
+| System disk and link | Internal UFS, ~4.35 GB/s | External USB-C NVMe, 5 Gbps |
+| Internal Android data | Wiped on first install | Kept if `macos_esp` exists; wiped once on stock |
+| Deep sleep | ~2% / overnight | Cuts 5 V VBUS, ~1% / overnight |
+
+- **Download and guide**: [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) · [docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md) (in Chinese: hardware, install/OTA, benchmarks, rollback, source builds)
+- **Issues and PRs**: Send general fixes upstream first (branch non-external PRs from `origin/dev`). Fork issues and changes outside upstream's scope are welcome in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) or PRs.
+
+<sub>Upstream README follows verbatim below. Where it differs, this section and `docs/EXTERNAL_NVME.md` take precedence.</sub>
 
 ---
 

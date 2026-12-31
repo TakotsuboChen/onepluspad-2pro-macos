@@ -1,23 +1,21 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-> [!IMPORTANT]
-> # onepluspad-2pro-macos-ext
->
-> 基于 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 维护的社区扩展分支，目前提供外置 USB-C NVMe 启动与断电休眠。若你的功能或改动不在上游收录范围内，欢迎提交至此分支。已有 `macos_esp` 分区时保留内置 Android 数据，原厂新机首次安装需新建引导分区并清空一次 Android 数据。
->
-> [![fork release](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?label=fork%20release&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
->
-> | 特性 | 上游内置 UFS 版 | 本分支 |
-> | :--- | :--- | :--- |
-> | **内置 UFS 占用** | 划出数十～数百 GiB | 仅 **`1.01 GiB`**（`1 GiB` `macos_esp` + `8 MiB` `macos_nvram`，无内置 `macos` 分区） |
-> | **系统盘位置** | 内置 UFS `macos` 分区 | 外置 USB-C NVMe 整盘，系统约占 `13 GiB` |
-> | **内置 Android 数据** | 首次安装需重分区并清空 | 已有 `macos_esp` 时保留；原厂新机首次切分引导分区清空一次 |
-> | **深度休眠** | 约 2% / 晚 | 休眠切断 5 V VBUS，整夜 9h48m 掉电 `1%`，DDR 驻留 `99.86%` |
-> | **读写上限** | 内置 UFS，约 4.35 GB/s | USB 3.2 Gen 1，5 Gbps |
-> | **更新体验** | `ErhaiStatus` → 启动菜单 → `installer.img` | 流程一致，更新源指向本仓库 Releases |
->
-> - **完整说明**：**[docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)**，包含硬件准备、安装更新、回滚与源码构建。
-> - **分支与发版**：`main` 和 `dev` 原样镜像上游；默认分支为 `external-usb-nvme`。日常使用请下载 Releases，后续版本采用 `vYY.M.REV` 编号并开启不可变发布。提非外置启动 PR 请从 `origin/dev` 切出。
-> - **贡献与反馈**：通用修复建议优先提交至上游；不在上游收录范围内的功能欢迎提 PR 至本仓库，本分支问题请反馈至[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)。
+# onepluspad-2pro-macos-ext
+
+[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的非官方社区分支，默认分支为 `external-usb-nvme`，提供外置 USB-C NVMe 启动与断电休眠。与上游无隶属关系；`main` 和 `dev` 原样镜像上游。
+
+[![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
+
+| 项目 | 上游内置 UFS 版 | 本分支 |
+| :--- | :--- | :--- |
+| 内置 UFS 占用 | 数十至数百 GiB | `1.01 GiB`，仅含引导与 NVRAM |
+| 系统盘与链路 | 内置 UFS，约 4.35 GB/s | 外置 USB-C NVMe，5 Gbps |
+| 内置 Android 数据 | 首次安装清空 | 已有 `macos_esp` 时保留；原厂新机清空一次 |
+| 深度休眠 | 约 2% / 晚 | 切断 5 V VBUS，约 1% / 晚 |
+
+- **下载与文档**：[Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) · [docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md)（硬件要求、安装更新、实测数据、回滚与构建）
+- **反馈与贡献**：通用修复请优先提交至上游（非外置改动可基于 `origin/dev`）；本分支问题及不在上游收录范围内的功能请提交至[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) 或 PR。
+
+<sub>下方为上游原文，内容冲突处以上方说明和 `docs/EXTERNAL_NVME.md` 为准。</sub>
 
 ---
 
