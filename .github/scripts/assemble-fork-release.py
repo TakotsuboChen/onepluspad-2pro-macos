@@ -115,26 +115,46 @@ def scan_privacy(dist):
     print('PRIVACY_HITS: []')
 
 
-def prefetch_installer_ui_pins(inputs):
-    lock = tomllib.loads((REPO / 'pins/installer-ui.lock.toml').read_text())
-    for pin in [lock['lvgl'], *lock['cjson'], *lock['font'], *lock['deb']]:
-        dst = inputs / pin['filename']
-        if dst.is_file() and sha256_file(dst) == pin['sha256']:
+def prefetch_installer_pins(inputs):
+    """Prefetch pinned installer and UI inputs via curl with mirror fallbacks (avoids urllib 403 from Cloudflare)."""
+    ui_lock = tomllib.loads((REPO / 'pins/installer-ui.lock.toml').read_text())
+    inst_lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    pins = [
+        ui_lock['lvgl'], *ui_lock['cjson'], *ui_lock['font'], *ui_lock['deb'],
+        *inst_lock['deb'], *inst_lock['build'], *inst_lock['tool'], *inst_lock['kernel_tool'],
+    ]
+    seen = set()
+    for pin in pins:
+        name = pin.get('filename')
+        want = pin.get('sha256')
+        if not name or not want or name in seen:
+            continue
+        seen.add(name)
+        dst = inputs / name
+        if dst.is_file() and sha256_file(dst) == want:
             continue
         urls = [u for u in (pin.get('url'), pin.get('mirror')) if u]
-        if 'NotoSansCJKsc-Regular.otf' in pin['filename']:
+        if any('ports.ubuntu.com/' in u for u in urls) and name.endswith('.deb'):
+            urls.append(f'https://launchpad.net/ubuntu/+archive/primary/+files/{name}')
+        if 'NotoSansCJKsc-Regular.otf' in name:
             urls.append(
                 'https://fastly.jsdelivr.net/gh/notofonts/noto-cjk@'
                 '523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
             )
         tmp = dst.with_suffix(dst.suffix + '.part')
+        ok = False
         for u in urls:
-            rc = subprocess.run(['curl', '-4', '-fL', '--http1.1', '--retry', '5', '--retry-all-errors',
-                                 '--retry-delay', '2', '-sS', '-o', str(tmp), u]).returncode
-            if rc == 0 and tmp.is_file() and sha256_file(tmp) == pin['sha256']:
+            rc = subprocess.run([
+                'curl', '-4', '-fL', '--http1.1', '--connect-timeout', '10', '--max-time', '120',
+                '--retry', '2', '--retry-delay', '2', '-sS', '-o', str(tmp), u,
+            ]).returncode
+            if rc == 0 and tmp.is_file() and sha256_file(tmp) == want:
                 tmp.replace(dst)
+                ok = True
                 break
             tmp.unlink(missing_ok=True)
+        if not ok:
+            print(f'WARNING: prefetch failed for {name}; tools/installer-build will retry directly', flush=True)
 
 
 def main():
@@ -211,7 +231,7 @@ def main():
     )
     (dist / 'PREBUILT-SHA256SUMS').write_text(sums_lines)
 
-    prefetch_installer_ui_pins(inputs)
+    prefetch_installer_pins(inputs)
     env = dict(os.environ, ERHAI_PULL_IMAGE='1', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.version', GIT_CONFIG_VALUE_0='HTTP/1.1')
     inst_out = work / 'ram-installer'
     subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs,
