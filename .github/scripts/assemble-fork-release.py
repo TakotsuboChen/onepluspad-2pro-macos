@@ -96,10 +96,14 @@ def replace_kernel_kexts(upstream_zst, fork_kexts, out_zst):
         subprocess.run(['zstd', '-q', '-T0', '-19', '-f', str(out_tar), '-o', str(out_zst)], check=True)
 
 
-def replace_erhaistatus_app(upstream_zst, fork_app, out_zst):
-    """Replace utilities/install/Applications/ErhaiStatus.app inside erhai-prebuilt-userland.tar.zst."""
+def replace_erhaistatus_app(upstream_zst, fork_app, wake_warm_root, out_zst):
+    """Replace ErhaiStatus.app and stage erhai-wake-warm inside erhai-prebuilt-userland.tar.zst."""
     if not fork_app.is_dir():
         raise SystemExit(f'Missing built ErhaiStatus-ext app at {fork_app}')
+    ww_bin = wake_warm_root / 'usr/local/libexec/erhai-wake-warm'
+    ww_plist = wake_warm_root / 'Library/LaunchDaemons/org.erhai.wake-warm.plist'
+    if not ww_bin.is_file() or not ww_plist.is_file():
+        raise SystemExit(f'Missing built erhai-wake-warm artifacts under {wake_warm_root}')
     with tempfile.TemporaryDirectory(prefix='.repack-userland-') as tmp:
         tdir = Path(tmp)
         in_tar = tdir / 'in.tar'
@@ -115,6 +119,12 @@ def replace_erhaistatus_app(upstream_zst, fork_app, out_zst):
         exe_rel = 'utilities/install/Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus'
         if not (stage / exe_rel).is_file():
             raise SystemExit(f'Missing executable after staging ErhaiStatus-ext: {exe_rel}')
+        ww_rel = 'utilities/install/usr/local/libexec/erhai-wake-warm'
+        ww_plist_rel = 'utilities/install/Library/LaunchDaemons/org.erhai.wake-warm.plist'
+        (stage / ww_rel).parent.mkdir(parents=True, exist_ok=True)
+        (stage / ww_plist_rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ww_bin, stage / ww_rel)
+        shutil.copyfile(ww_plist, stage / ww_plist_rel)
         with tarfile.open(out_tar, 'w', format=tarfile.GNU_FORMAT) as tf:
             for item in sorted(stage.rglob('*')):
                 if item.is_dir() and not item.is_symlink():
@@ -124,7 +134,7 @@ def replace_erhaistatus_app(upstream_zst, fork_app, out_zst):
                 info.uid = info.gid = 0
                 info.uname = info.gname = ''
                 info.mtime = 0
-                is_exec = rel == exe_rel or ((item.stat().st_mode & 0o111) and not item.is_symlink() and not rel.startswith('utilities/install/Applications/ErhaiStatus.app/'))
+                is_exec = rel in (exe_rel, ww_rel) or ((item.stat().st_mode & 0o111) and not item.is_symlink() and not rel.startswith('utilities/install/Applications/ErhaiStatus.app/'))
                 info.mode = 0o755 if is_exec else 0o644
                 if item.is_file() and not item.is_symlink():
                     with item.open('rb') as stream:
@@ -133,6 +143,7 @@ def replace_erhaistatus_app(upstream_zst, fork_app, out_zst):
                     tf.addfile(info)
         subprocess.run(['zstd', '-q', '-T0', '-19', '-f', str(out_tar), '-o', str(out_zst)], check=True)
     print('erhaistatus-ext replace: PASSED')
+    print('erhai-wake-warm stage: PASSED')
 
 
 def scan_privacy(dist):
@@ -248,9 +259,10 @@ def main():
     replace_kernel_kexts(up_dir / 'erhai-prebuilt-kernel.tar.zst', kexts_dir,
                          dist / 'erhai-prebuilt-kernel.tar.zst')
     erhai_app = kexts_dir / 'erhaistatus/ErhaiStatus.app'
+    wake_warm_root = kexts_dir / 'wake-warm'
     if erhai_app.is_dir():
         replace_erhaistatus_app(up_dir / 'erhai-prebuilt-userland.tar.zst', erhai_app,
-                              dist / 'erhai-prebuilt-userland.tar.zst')
+                              wake_warm_root, dist / 'erhai-prebuilt-userland.tar.zst')
     else:
         raise SystemExit(f'Missing ErhaiStatus-ext bundle in artifact: {erhai_app}')
 

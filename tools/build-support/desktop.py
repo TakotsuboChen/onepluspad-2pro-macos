@@ -64,6 +64,7 @@ DRIVER_UTILITIES = {
     'ErhaiKeyboard': ('usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
     'ErhaiPenCharger': ('usr/local/bin/erhai-pen', 'Applications/ErhaiPen.app/', 'Library/LaunchAgents/org.erhai.pen.plist'),
     'ErhaiAudio': ('System/Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/',),
+    'ErhaiUsbDiskProxy': ('usr/local/libexec/erhai-wake-warm', 'Library/LaunchDaemons/org.erhai.wake-warm.plist'),
 }
 
 
