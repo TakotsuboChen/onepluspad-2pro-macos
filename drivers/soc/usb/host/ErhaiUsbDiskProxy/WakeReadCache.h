@@ -2,22 +2,28 @@
 // Portable two-tier 4-way set-associative clean read-only wake block cache for
 // ErhaiUsbDiskProxy. No IOKit dependencies; host-tested.
 //
-// Architecture (v2):
+// Architecture (v4):
 //   - PinPool (64 MiB, 16384 x 4 KiB, 4-way): strictly reserved for wake-hot pages
 //     (any page ever touched during a wake window or loaded via root-only WakePinWarm).
-//     Normal Online reads can NEVER evict PinPool slots.
+//     Normal Online reads/writes can NEVER evict PinPool slots.
 //   - SmallLruPool (512 MiB, 131072 x 4 KiB, 4-way): caches non-hot Online reads
-//     <= 64 KiB so sequential bulk streams (Spotlight, dyld, media) do not thrash
-//     small metadata pages before W1 or across wakes.
+//     <= 64 KiB (and +/-64 KiB neighbor prefetches around hot ranges) so sequential
+//     bulk streams do not thrash small metadata pages.
+//   - WritePool (64 MiB, 16384 x 4 KiB, 4-way): write-through caches clean completed
+//     Online writes <= 256 KiB (hot pages write-through directly into PinPool) so
+//     freshly written APFS metadata, logs, and shifted blocks survive VBUS-cut sleep
+//     without evicting PinPool or SmallLruPool.
 //   - WakeHotSet (65536 open-addressed slots, max 32768 unique pages): remembers
-//     every wake-hot pageIdx even across write invalidations so the next read refills
-//     it directly back into PinPool.
+//     every wake-hot pageIdx even across write invalidations so the next read/write
+//     refills it directly back into PinPool.
 //
 // Safety invariants:
-//   - Only clean, completed, 4 KiB-aligned READs (<= 256 KiB) are ever cached.
-//   - Writes and unmaps are never cached; every write/unmap bumps writeEpoch and
-//     invalidates overlapping 4 KiB pages in BOTH pools immediately (marking any
-//     Filling/pinned slot InvalidatePending so racing readers discard stale data).
+//   - Only clean, completed, 4 KiB-aligned READs (<= 256 KiB) and WRITEs (<= 256 KiB)
+//     are ever cached. Unmaps are never cached.
+//   - Every write/unmap bumps writeEpoch and invalidates overlapping 4 KiB pages in
+//     ALL THREE pools immediately (marking any Filling/pinned slot InvalidatePending
+//     so racing readers discard stale data). Write-through slots use a per-submission
+//     token and only become Valid after disk completion succeeds with exact byte count.
 //   - Metadata lock is held only during state transitions, never across byte copies.
 //   - Cache hits are served only while Suspended/Verifying with inFlight==0 and no
 //     overlapping write in the replay queue.
@@ -36,13 +42,18 @@ constexpr uint32_t kSmallLruMaxSectors = 128u;             // 64 KiB max non-hot
 constexpr uint32_t kCacheChunkPages = 256u;                // 1 MiB per allocation chunk
 constexpr uint32_t kPinNumChunks = 64u;                    // 64 MiB PinPool
 constexpr uint32_t kLruNumChunks = 512u;                   // 512 MiB SmallLruPool
-constexpr uint32_t kCacheNumChunks = kPinNumChunks + kLruNumChunks;  // 576 MiB total
-constexpr uint32_t kPinSlots = kCacheChunkPages * kPinNumChunks;     // 16384
-constexpr uint32_t kLruSlots = kCacheChunkPages * kLruNumChunks;     // 131072
-constexpr uint32_t kCacheSlots = kPinSlots + kLruSlots;              // 147456
+constexpr uint32_t kWriteNumChunks = 64u;                  // 64 MiB WritePool
+constexpr uint32_t kCacheNumChunks = kPinNumChunks + kLruNumChunks + kWriteNumChunks;  // 640 MiB total
+constexpr uint32_t kPinSlots = kCacheChunkPages * kPinNumChunks;      // 16384
+constexpr uint32_t kLruSlots = kCacheChunkPages * kLruNumChunks;      // 131072
+constexpr uint32_t kWriteSlots = kCacheChunkPages * kWriteNumChunks;  // 16384
+constexpr uint32_t kWriteBase = kPinSlots + kLruSlots;                // 147456
+constexpr uint32_t kCacheSlots = kWriteBase + kWriteSlots;            // 163840
 constexpr uint32_t kCacheWays = 4u;
 constexpr uint32_t kPinSets = kPinSlots / kCacheWays;      // 4096
 constexpr uint32_t kLruSets = kLruSlots / kCacheWays;      // 32768
+constexpr uint32_t kWriteSets = kWriteSlots / kCacheWays;  // 4096
+constexpr uint32_t kWakeNeighborSectors = 128u;            // +/-64 KiB neighbor read-ahead into SmallLruPool
 constexpr uint32_t kWakeHotCap = 65536u;                   // 512 KiB open-addressed hash set
 constexpr uint32_t kWakeHotMaxEntries = 32768u;            // <= 50% load factor
 constexpr uint32_t kWakeHotMaxRanges = 4096u;              // <= 64 KiB serialized property
@@ -51,6 +62,7 @@ constexpr uint32_t kWakeLogCap = 64u;
 
 static_assert((kPinSets & (kPinSets - 1u)) == 0, "kPinSets must be power of two");
 static_assert((kLruSets & (kLruSets - 1u)) == 0, "kLruSets must be power of two");
+static_assert((kWriteSets & (kWriteSets - 1u)) == 0, "kWriteSets must be power of two");
 static_assert((kWakeHotCap & (kWakeHotCap - 1u)) == 0, "kWakeHotCap must be power of two");
 
 inline uint64_t cacheMix64(uint64_t pageIdx) {
@@ -67,6 +79,10 @@ inline uint32_t pinSetIndex(uint64_t pageIdx) {
 
 inline uint32_t lruSetIndex(uint64_t pageIdx) {
     return uint32_t(cacheMix64(pageIdx ^ 0xa5a5a5a55a5a5a5aull)) & (kLruSets - 1u);
+}
+
+inline uint32_t writeSetIndex(uint64_t pageIdx) {
+    return uint32_t(cacheMix64(pageIdx ^ 0x517cc1b727220a95ull)) & (kWriteSets - 1u);
 }
 
 inline bool isCacheableRange(uint32_t blockSize, uint64_t block, uint64_t count) {
@@ -180,25 +196,29 @@ inline uint32_t coalesceHotPages(uint64_t *pages, uint32_t pageCount,
 
 class WakeReadCacheMeta {
 public:
-    CacheSlot *slots = nullptr;       // kCacheSlots total: [0, kPinSlots) PinPool, [kPinSlots, kCacheSlots) SmallLruPool
+    CacheSlot *slots = nullptr;       // [0, kPinSlots) PinPool, [kPinSlots, kWriteBase) SmallLruPool, [kWriteBase, kCacheSlots) WritePool
     uint64_t *hotSet = nullptr;       // kWakeHotCap open-addressed hash table
     bool lruEnabled = false;          // true if SmallLruPool chunks allocated
+    bool writeEnabled = false;        // true if WritePool chunks allocated
     uint64_t writeEpoch = 1;
     uint32_t useClock = 0;
     uint32_t pinValid = 0;
     uint32_t lruValid = 0;
+    uint32_t writeValid = 0;
     uint32_t hotCount = 0;
     uint32_t hotGen = 0;
     bool hotDirty = false;
 
     uint64_t fills = 0;
     uint64_t pinFills = 0;
+    uint64_t writeFills = 0;
     uint64_t bulkSkips = 0;
     uint64_t invals = 0;
     uint64_t epochSkips = 0;
     uint64_t hits = 0;
     uint64_t pinHits = 0;
     uint64_t lruHits = 0;
+    uint64_t writeHits = 0;
     uint64_t promoted = 0;
     uint64_t misses = 0;
     uint64_t wakeWrites = 0;
@@ -216,10 +236,11 @@ public:
     uint32_t wakeWritesCur = 0;
     uint32_t wakeUncachedCur = 0;
 
-    void attach(CacheSlot *table, uint64_t *hotTable, bool hasLruPool) {
+    void attach(CacheSlot *table, uint64_t *hotTable, bool hasLruPool, bool hasWritePool = false) {
         slots = table;
         hotSet = hotTable;
         lruEnabled = hasLruPool;
+        writeEnabled = hasWritePool;
         resetAll();
     }
 
@@ -233,6 +254,7 @@ public:
         ++writeEpoch;
         pinValid = 0;
         lruValid = 0;
+        writeValid = 0;
         hotCount = 0;
         hotDirty = false;
         useClock = 0;
@@ -340,6 +362,16 @@ public:
         return slotIdx >= 0 && uint32_t(slotIdx) < kPinSlots;
     }
 
+    static bool isWriteSlot(int32_t slotIdx) {
+        return slotIdx >= 0 && uint32_t(slotIdx) >= kWriteBase && uint32_t(slotIdx) < kCacheSlots;
+    }
+
+    void decValid(int32_t slotIdx) {
+        if (uint32_t(slotIdx) < kPinSlots) { if (pinValid > 0) --pinValid; }
+        else if (uint32_t(slotIdx) < kWriteBase) { if (lruValid > 0) --lruValid; }
+        else { if (writeValid > 0) --writeValid; }
+    }
+
     int32_t reserveInPool(uint32_t poolBase, uint32_t setIdx, uint64_t pageIdx, uint64_t startEpoch) {
         const uint32_t base = poolBase + setIdx * kCacheWays;
         int32_t emptyIdx = -1;
@@ -368,10 +400,7 @@ public:
         const int32_t chosen = emptyIdx >= 0 ? emptyIdx : lruIdx;
         if (chosen < 0) return -1;
         CacheSlot &dst = slots[chosen];
-        if (dst.state == CacheSlotState::Valid) {
-            if (uint32_t(chosen) < kPinSlots) { if (pinValid > 0) --pinValid; }
-            else { if (lruValid > 0) --lruValid; }
-        }
+        if (dst.state == CacheSlotState::Valid) decValid(chosen);
         dst.pageIdx = pageIdx;
         dst.fillEpoch = startEpoch;
         dst.state = CacheSlotState::Filling;
@@ -397,6 +426,56 @@ public:
         return reserveInPool(kPinSlots, lruSetIndex(pageIdx), pageIdx, startEpoch);
     }
 
+    // Reserve a write-through slot after invalidateRange(block, count) bumped writeEpoch to `writeToken`.
+    // Uses a per-submission token (not global writeEpoch) so unrelated concurrent writes do not cancel each other.
+    int32_t beginWriteThrough(uint64_t pageIdx, uint64_t writeToken) {
+        if (!slots || writeToken == 0) return -1;
+        if (isHot(pageIdx)) {
+            return reserveInPool(0, pinSetIndex(pageIdx), pageIdx, writeToken);
+        }
+        if (!writeEnabled) return -1;
+        return reserveInPool(kWriteBase, writeSetIndex(pageIdx), pageIdx, writeToken);
+    }
+
+    bool finishWriteThrough(int32_t slotIdx, uint64_t pageIdx, uint64_t writeToken, bool writeOk) {
+        if (!slots || slotIdx < 0 || uint32_t(slotIdx) >= kCacheSlots || writeToken == 0) return false;
+        CacheSlot &s = slots[slotIdx];
+        if (s.state == CacheSlotState::InvalidatePending && s.pageIdx == pageIdx && s.fillEpoch == writeToken) {
+            if (s.pin == 0) {
+                s.state = CacheSlotState::Empty;
+                s.pageIdx = 0;
+                s.fillEpoch = 0;
+            }
+            ++epochSkips;
+            return false;
+        }
+        if (s.state != CacheSlotState::Filling || s.pageIdx != pageIdx || s.fillEpoch != writeToken) {
+            ++epochSkips;
+            return false;
+        }
+        if (writeOk) {
+            s.state = CacheSlotState::Valid;
+            s.lastUse = ++useClock;
+            ++fills;
+            if (uint32_t(slotIdx) < kPinSlots) {
+                ++pinValid;
+                ++pinFills;
+            } else if (uint32_t(slotIdx) >= kWriteBase) {
+                ++writeValid;
+                ++writeFills;
+            } else {
+                ++lruValid;
+            }
+            return true;
+        }
+        if (s.pin == 0) {
+            s.state = CacheSlotState::Empty;
+            s.pageIdx = 0;
+            s.fillEpoch = 0;
+        }
+        return false;
+    }
+
     bool finishFill(int32_t slotIdx, uint64_t pageIdx, uint64_t startEpoch, bool copyOk) {
         if (!slots || slotIdx < 0 || uint32_t(slotIdx) >= kCacheSlots) return false;
         CacheSlot &s = slots[slotIdx];
@@ -411,6 +490,9 @@ public:
             if (uint32_t(slotIdx) < kPinSlots) {
                 ++pinValid;
                 ++pinFills;
+            } else if (uint32_t(slotIdx) >= kWriteBase) {
+                ++writeValid;
+                ++writeFills;
             } else {
                 ++lruValid;
             }
@@ -427,16 +509,16 @@ public:
         return false;
     }
 
-    void invalidateSlot(CacheSlot &s, bool inPin) {
+    void invalidateSlot(CacheSlot &s, int32_t slotIdx) {
         if (s.state == CacheSlotState::Valid) {
             if (s.pin > 0) {
                 s.state = CacheSlotState::InvalidatePending;
             } else {
                 s.state = CacheSlotState::Empty;
                 s.pageIdx = 0;
+                s.fillEpoch = 0;
             }
-            if (inPin) { if (pinValid > 0) --pinValid; }
-            else { if (lruValid > 0) --lruValid; }
+            decValid(slotIdx);
             ++invals;
         } else if (s.state == CacheSlotState::Filling) {
             s.state = CacheSlotState::InvalidatePending;
@@ -453,25 +535,34 @@ public:
         const uint64_t lastPage = wrap ? firstPage + kCacheSlots : (endSector - 1ull) / kCacheSectorsPerPage;
         if (wrap || lastPage - firstPage >= (kPinSets / 2u)) {
             for (uint32_t i = 0; i < kCacheSlots; ++i) {
-                invalidateSlot(slots[i], i < kPinSlots);
+                invalidateSlot(slots[i], int32_t(i));
             }
             return;
         }
         for (uint64_t p = firstPage; p <= lastPage; ++p) {
             const uint32_t pBase = pinSetIndex(p) * kCacheWays;
             for (uint32_t w = 0; w < kCacheWays; ++w) {
-                if (slots[pBase + w].pageIdx == p) invalidateSlot(slots[pBase + w], true);
+                const uint32_t idx = pBase + w;
+                if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx));
             }
             if (lruEnabled) {
                 const uint32_t lBase = kPinSlots + lruSetIndex(p) * kCacheWays;
                 for (uint32_t w = 0; w < kCacheWays; ++w) {
-                    if (slots[lBase + w].pageIdx == p) invalidateSlot(slots[lBase + w], false);
+                    const uint32_t idx = lBase + w;
+                    if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx));
+                }
+            }
+            if (writeEnabled) {
+                const uint32_t wBase = kWriteBase + writeSetIndex(p) * kCacheWays;
+                for (uint32_t w = 0; w < kCacheWays; ++w) {
+                    const uint32_t idx = wBase + w;
+                    if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx));
                 }
             }
         }
     }
 
-    // Search PinPool first, then SmallLruPool. Pins all matched slots until unpinSlots().
+    // Search PinPool, then WritePool, then SmallLruPool. Pins all matched slots until unpinSlots().
     bool lookupAll(uint64_t block, uint64_t count, int32_t outSlots[kCacheMaxReadPages], uint32_t &outPages) {
         outPages = 0;
         if (!slots || !isCacheableRange(512u, block, count)) return false;
@@ -486,6 +577,16 @@ public:
                 if (s.state == CacheSlotState::Valid && s.pageIdx == p && s.pin < 0xffffu) {
                     hit = int32_t(pBase + w);
                     break;
+                }
+            }
+            if (hit < 0 && writeEnabled) {
+                const uint32_t wBase = kWriteBase + writeSetIndex(p) * kCacheWays;
+                for (uint32_t w = 0; w < kCacheWays; ++w) {
+                    CacheSlot &s = slots[wBase + w];
+                    if (s.state == CacheSlotState::Valid && s.pageIdx == p && s.pin < 0xffffu) {
+                        hit = int32_t(wBase + w);
+                        break;
+                    }
                 }
             }
             if (hit < 0 && lruEnabled) {

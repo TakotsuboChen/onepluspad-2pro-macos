@@ -505,6 +505,7 @@ public:
 
     bool fCacheReady = false;
     bool fCacheLruReady = false;
+    bool fCacheWriteReady = false;
     CacheSlot *fCacheSlots = nullptr;
     uint64_t *fHotSet = nullptr;
     uint8_t *fCacheChunks[kCacheNumChunks] = {};
@@ -612,10 +613,10 @@ public:
         IOFree(ranges, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange));
     }
 
-    void promoteLruSlotToPin(int32_t lruSlot) {
-        if (!fCacheReady || !fCacheLock || WakeReadCacheMeta::isPinSlot(lruSlot)) return;
+    void promoteSlotToPin(int32_t srcIdx) {
+        if (!fCacheReady || !fCacheLock || WakeReadCacheMeta::isPinSlot(srcIdx)) return;
         IOSimpleLockLock(fCacheLock);
-        const CacheSlot &srcSlot = fCache.slots[lruSlot];
+        const CacheSlot &srcSlot = fCache.slots[srcIdx];
         if (srcSlot.state != CacheSlotState::Valid || srcSlot.pin == 0) {
             IOSimpleLockUnlock(fCacheLock);
             return;
@@ -626,7 +627,7 @@ public:
         const int32_t pinSlot = fCache.beginFill(p, kCacheSectorsPerPage, ep, true);
         IOSimpleLockUnlock(fCacheLock);
         if (pinSlot < 0) return;
-        memcpy(cacheSlotPtr(uint32_t(pinSlot)), cacheSlotPtr(uint32_t(lruSlot)), kCachePageBytes);
+        memcpy(cacheSlotPtr(uint32_t(pinSlot)), cacheSlotPtr(uint32_t(srcIdx)), kCachePageBytes);
         IOSimpleLockLock(fCacheLock);
         if (fCache.finishFill(pinSlot, p, ep, true)) ++fCache.promoted;
         IOSimpleLockUnlock(fCacheLock);
@@ -677,6 +678,10 @@ public:
         uint64_t readBlock = 0;
         uint64_t readCount = 0;
         uint64_t readEpoch = 0;
+        uint64_t writeToken = 0;
+        uint64_t writeBlock = 0;
+        uint32_t writePages = 0;
+        int32_t writeSlots[kCacheMaxReadPages] = {};
         uint64_t opSeq = 0;
         bool used = false;
         WrapSlot *next = nullptr;
@@ -789,11 +794,12 @@ public:
         putNum64(d, "flags", (hasBe ? 1u : 0u) | (asleep ? 2u : 0u) | (ackPend ? 4u : 0u) | (sleepReq ? 8u : 0u));
         if (fCacheLock) {
             IOSimpleLockLock(fCacheLock);
-            const uint64_t cPinVal = fCache.pinValid, cLruVal = fCache.lruValid;
+            const uint64_t cPinVal = fCache.pinValid, cLruVal = fCache.lruValid, cWrVal = fCache.writeValid;
             const uint64_t cHot = fCache.hotCount, cHotGen = fCache.hotGen;
-            const uint64_t cFills = fCache.fills, cPinFills = fCache.pinFills, cBulk = fCache.bulkSkips;
+            const uint64_t cFills = fCache.fills, cPinFills = fCache.pinFills, cWrFills = fCache.writeFills;
+            const uint64_t cBulk = fCache.bulkSkips;
             const uint64_t cInvals = fCache.invals, cSkips = fCache.epochSkips;
-            const uint64_t cHits = fCache.hits, cPinHits = fCache.pinHits, cLruHits = fCache.lruHits;
+            const uint64_t cHits = fCache.hits, cPinHits = fCache.pinHits, cLruHits = fCache.lruHits, cWrHits = fCache.writeHits;
             const uint64_t cProm = fCache.promoted, cMisses = fCache.misses;
             const uint64_t cHitBytes = fCache.wakeHitBytes, cWrites = fCache.wakeWrites, cUnc = fCache.wakeUncached;
             const uint64_t cWarmQ = fCache.warmQueued, cWarmD = fCache.warmDone;
@@ -802,16 +808,19 @@ public:
             putNum64(d, "cacheReady", fCacheReady ? 1 : 0);
             putNum64(d, "pinValid", cPinVal);
             putNum64(d, "lruValid", cLruVal);
+            putNum64(d, "writeValid", cWrVal);
             putNum64(d, "hotPages", cHot);
             putNum64(d, "hotGen", cHotGen);
             putNum64(d, "cacheFills", cFills);
             putNum64(d, "pinFills", cPinFills);
+            putNum64(d, "writeFills", cWrFills);
             putNum64(d, "bulkSkips", cBulk);
             putNum64(d, "cacheInvals", cInvals);
             putNum64(d, "cacheEpochSkips", cSkips);
             putNum64(d, "cacheHits", cHits);
             putNum64(d, "pinHits", cPinHits);
             putNum64(d, "lruHits", cLruHits);
+            putNum64(d, "writeHits", cWrHits);
             putNum64(d, "promoted", cProm);
             putNum64(d, "cacheMisses", cMisses);
             putNum64(d, "cacheHitBytes", cHitBytes);
@@ -857,6 +866,13 @@ public:
         const uint64_t readBlock = w->readBlock;
         const uint64_t readCount = w->readCount;
         const uint64_t readEpoch = w->readEpoch;
+        const uint64_t writeToken = w->writeToken;
+        const uint64_t writeBlock = w->writeBlock;
+        const uint32_t writePages = w->writePages;
+        int32_t writeSlots[kCacheMaxReadPages] = {};
+        if (writeToken != 0) {
+            for (uint32_t i = 0; i < writePages && i < kCacheMaxReadPages; ++i) writeSlots[i] = w->writeSlots[i];
+        }
         const uint64_t doneSeq = w->opSeq;
         uint32_t wakeBits = 0;
         // Never take sleeping IOLock in IOStorageCompletion context: use leaf IOSimpleLock + thread_call.
@@ -872,6 +888,9 @@ public:
         w->readBlock = 0;
         w->readCount = 0;
         w->readEpoch = 0;
+        w->writeToken = 0;
+        w->writeBlock = 0;
+        w->writePages = 0;
         w->used = false;
         w->opSeq = 0;
         w->next = self->fWrapFree;
@@ -880,6 +899,17 @@ public:
         if (self->fPm.inFlight == 0) wakeBits |= 1u;
         if (self->fPm.queued > 0 && self->fWrapFree && !self->fSyncBusy && self->fPm.inFlight < self->fMaxQd) wakeBits |= 2u;
         IOSimpleLockUnlock(self->fSlotLock);
+        if (writeToken != 0 && self->fCacheReady && self->fCacheLock) {
+            const bool writeOk = (status == kIOReturnSuccess && actualByteCount == uint64_t(writePages) * kCachePageBytes);
+            const uint64_t firstPage = writeBlock / kCacheSectorsPerPage;
+            IOSimpleLockLock(self->fCacheLock);
+            for (uint32_t i = 0; i < writePages && i < kCacheMaxReadPages; ++i) {
+                if (writeSlots[i] >= 0) {
+                    (void)self->fCache.finishWriteThrough(writeSlots[i], firstPage + i, writeToken, writeOk);
+                }
+            }
+            IOSimpleLockUnlock(self->fCacheLock);
+        }
         if (readBuf) {
             if (status == kIOReturnSuccess && actualByteCount == readCount * 512ull) {
                 self->fillCacheFromRead(readBuf, readBlock, readCount, readEpoch);
@@ -1049,7 +1079,7 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
                 }
             }
             bool lruOk = pinOk;
-            for (uint32_t i = kPinNumChunks; lruOk && i < kCacheNumChunks; ++i) {
+            for (uint32_t i = kPinNumChunks; lruOk && i < kPinNumChunks + kLruNumChunks; ++i) {
                 fCacheChunks[i] = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
                 if (!fCacheChunks[i]) {
                     note("wake-cache: SmallLruPool alloc stopped at %u/%u; PinPool only", i - kPinNumChunks, kLruNumChunks);
@@ -1057,16 +1087,32 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
                 }
             }
             if (!lruOk) {
-                for (uint32_t i = kPinNumChunks; i < kCacheNumChunks; ++i) {
+                for (uint32_t i = kPinNumChunks; i < kPinNumChunks + kLruNumChunks; ++i) {
+                    if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
+                }
+            }
+            bool writeOk = pinOk;
+            for (uint32_t i = kPinNumChunks + kLruNumChunks; writeOk && i < kCacheNumChunks; ++i) {
+                fCacheChunks[i] = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
+                if (!fCacheChunks[i]) {
+                    note("wake-cache: WritePool alloc stopped at %u/%u; disabled", i - (kPinNumChunks + kLruNumChunks), kWriteNumChunks);
+                    writeOk = false;
+                }
+            }
+            if (!writeOk) {
+                for (uint32_t i = kPinNumChunks + kLruNumChunks; i < kCacheNumChunks; ++i) {
                     if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
                 }
             }
             if (pinOk) {
-                fCache.attach(fCacheSlots, fHotSet, lruOk);
+                fCache.attach(fCacheSlots, fHotSet, lruOk, writeOk);
                 fCacheReady = true;
                 fCacheLruReady = lruOk;
-                note("wake-cache v3: pin=%u MiB lru=%u MiB (4-way)",
-                     (kPinSlots * kCachePageBytes) >> 20, lruOk ? ((kLruSlots * kCachePageBytes) >> 20) : 0u);
+                fCacheWriteReady = writeOk;
+                note("wake-cache v4: pin=%u MiB lru=%u MiB write=%u MiB (4-way)",
+                     (kPinSlots * kCachePageBytes) >> 20,
+                     lruOk ? ((kLruSlots * kCachePageBytes) >> 20) : 0u,
+                     writeOk ? ((kWriteSlots * kCachePageBytes) >> 20) : 0u);
             } else {
                 for (uint32_t i = 0; i < kCacheNumChunks; ++i) {
                     if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
@@ -1267,17 +1313,51 @@ IOReturn ErhaiUsbDiskProxy::dispatchDirectLocked(IOMemoryDescriptor *buffer, UIn
                            isCacheableRange(fSaved->blockSize, block, count) &&
                            buffer && buffer->getDirection() == kIODirectionIn &&
                            buffer->getLength() == count * 512ull;
+    const bool cacheWrite = fCacheReady && fCacheLock && fSaved &&
+                            isCacheableRange(fSaved->blockSize, block, count) &&
+                            buffer && buffer->getDirection() == kIODirectionOut &&
+                            buffer->getLength() == count * 512ull;
     uint64_t readEpoch = 0;
+    uint64_t writeToken = 0;
+    uint32_t writePages = 0;
+    int32_t writeSlots[kCacheMaxReadPages] = {};
     if (cacheRead) {
         IOSimpleLockLock(fCacheLock);
         readEpoch = fCache.writeEpoch;
         IOSimpleLockUnlock(fCacheLock);
         buffer->retain();
+    } else if (cacheWrite) {
+        writePages = uint32_t(count / kCacheSectorsPerPage);
+        const uint64_t firstPage = block / kCacheSectorsPerPage;
+        IOSimpleLockLock(fCacheLock);
+        fCache.invalidateRange(block, count);
+        writeToken = fCache.writeEpoch;
+        for (uint32_t i = 0; i < writePages; ++i) {
+            writeSlots[i] = fCache.beginWriteThrough(firstPage + i, writeToken);
+        }
+        IOSimpleLockUnlock(fCacheLock);
+        for (uint32_t i = 0; i < writePages; ++i) {
+            if (writeSlots[i] < 0) continue;
+            uint8_t *dst = cacheSlotPtr(uint32_t(writeSlots[i]));
+            const IOByteCount got = buffer->readBytes(size_t(i) * kCachePageBytes, dst, kCachePageBytes);
+            if (got != kCachePageBytes) {
+                IOSimpleLockLock(fCacheLock);
+                (void)fCache.finishWriteThrough(writeSlots[i], firstPage + i, writeToken, false);
+                IOSimpleLockUnlock(fCacheLock);
+                writeSlots[i] = -1;
+            }
+        }
     }
     w->readBuf = cacheRead ? buffer : nullptr;
     w->readBlock = cacheRead ? block : 0;
     w->readCount = cacheRead ? count : 0;
     w->readEpoch = cacheRead ? readEpoch : 0;
+    w->writeToken = cacheWrite ? writeToken : 0;
+    w->writeBlock = cacheWrite ? block : 0;
+    w->writePages = cacheWrite ? writePages : 0;
+    if (cacheWrite) {
+        for (uint32_t i = 0; i < writePages; ++i) w->writeSlots[i] = writeSlots[i];
+    }
     w->used = true;
     w->opSeq = seq;
     w->orig = comp;
@@ -1314,10 +1394,20 @@ IOReturn ErhaiUsbDiskProxy::dispatchDirectLocked(IOMemoryDescriptor *buffer, UIn
             if (rec.seq == w->opSeq) { rec.rc = int32_t(r); rec.done = 2; }
         }
         IOMemoryDescriptor *dropBuf = w->readBuf;
+        const uint64_t dropWrTok = w->writeToken;
+        const uint64_t dropWrBlk = w->writeBlock;
+        const uint32_t dropWrPages = w->writePages;
+        int32_t dropWrSlots[kCacheMaxReadPages] = {};
+        if (dropWrTok != 0) {
+            for (uint32_t i = 0; i < dropWrPages && i < kCacheMaxReadPages; ++i) dropWrSlots[i] = w->writeSlots[i];
+        }
         w->readBuf = nullptr;
         w->readBlock = 0;
         w->readCount = 0;
         w->readEpoch = 0;
+        w->writeToken = 0;
+        w->writeBlock = 0;
+        w->writePages = 0;
         w->used = false;
         w->opSeq = 0;
         w->next = fWrapFree;
@@ -1326,6 +1416,14 @@ IOReturn ErhaiUsbDiskProxy::dispatchDirectLocked(IOMemoryDescriptor *buffer, UIn
         if (fPm.inFlight == 0) wakeBits |= 1u;
         if (fPm.queued > 0 && fWrapFree && !fSyncBusy && fPm.inFlight < fMaxQd) wakeBits |= 2u;
         IOSimpleLockUnlock(fSlotLock);
+        if (dropWrTok != 0 && fCacheReady && fCacheLock) {
+            const uint64_t firstPage = dropWrBlk / kCacheSectorsPerPage;
+            IOSimpleLockLock(fCacheLock);
+            for (uint32_t i = 0; i < dropWrPages && i < kCacheMaxReadPages; ++i) {
+                if (dropWrSlots[i] >= 0) (void)fCache.finishWriteThrough(dropWrSlots[i], firstPage + i, dropWrTok, false);
+            }
+            IOSimpleLockUnlock(fCacheLock);
+        }
         if (dropBuf) dropBuf->release();
         if (wakeBits & 1u) IOLockWakeup(fLock, &fDrainWait, true);
         if ((wakeBits & 2u) &&
@@ -1386,18 +1484,20 @@ IOReturn ErhaiUsbDiskProxy::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
                             break;
                         }
                     }
-                    uint32_t nLru = 0;
+                    uint32_t nLru = 0, nWrite = 0;
                     for (uint32_t i = 0; i < hitPages; ++i) {
                         if (!WakeReadCacheMeta::isPinSlot(hitSlots[i])) {
-                            ++nLru;
-                            promoteLruSlotToPin(hitSlots[i]);
+                            if (WakeReadCacheMeta::isWriteSlot(hitSlots[i])) ++nWrite;
+                            else ++nLru;
+                            promoteSlotToPin(hitSlots[i]);
                         }
                     }
                     IOSimpleLockLock(fCacheLock);
                     fCache.unpinSlots(hitSlots, hitPages);
                     if (copiedAll) {
                         fCache.recordWakeOp('H', block, count);
-                        if (nLru == 0) ++fCache.pinHits;
+                        if (nLru == 0 && nWrite == 0) ++fCache.pinHits;
+                        else if (nWrite > 0 && nLru == 0) ++fCache.writeHits;
                         else ++fCache.lruHits;
                     } else {
                         fCache.markHotRange(block, count);
@@ -1825,26 +1925,34 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
             const uint32_t wHits = fCache.wakeHits, wMiss = fCache.wakeMisses;
             const uint32_t wWr = fCache.wakeWritesCur, wUnc = fCache.wakeUncachedCur;
             const uint32_t wN = fCache.wakeLogCount, pVal = fCache.pinValid, lVal = fCache.lruValid;
+            const uint32_t wrVal = fCache.writeValid;
             const uint32_t hCnt = fCache.hotCount;
             const uint64_t cFills = fCache.fills, cBulk = fCache.bulkSkips, cProm = fCache.promoted;
+            const uint64_t cWrHits = fCache.writeHits, cWrFills = fCache.writeFills;
             for (uint32_t i = 0; i < wN; ++i) logSnap[i] = fCache.wakeLog[i];
             IOSimpleLockUnlock(fCacheLock);
-            note("wake-cache: h=%u m=%u w=%u u=%u pin=%u/%u lru=%u hot=%u prom=%llu fills=%llu bulk=%llu",
-                 wHits, wMiss, wWr, wUnc, pVal, kPinSlots, lVal, hCnt,
-                 (unsigned long long)cProm, (unsigned long long)cFills, (unsigned long long)cBulk);
+            note("wake-cache: h=%u m=%u w=%u u=%u pin=%u/%u lru=%u wp=%u wf=%llu wh=%llu hot=%u prom=%llu fills=%llu bulk=%llu",
+                 wHits, wMiss, wWr, wUnc, pVal, kPinSlots, lVal, wrVal,
+                 (unsigned long long)cWrFills, (unsigned long long)cWrHits,
+                 hCnt, (unsigned long long)cProm, (unsigned long long)cFills, (unsigned long long)cBulk);
             char missStr[180];
             size_t pos = 0;
             missStr[0] = '\0';
-            uint32_t shown = 0;
-            for (uint32_t i = 0; i < wN && shown < 10 && pos + 24 < sizeof(missStr); ++i) {
+            uint32_t shown = 0, chunkIdx = 0;
+            for (uint32_t i = 0; i < wN && shown < 24; ++i) {
                 if (logSnap[i].kind != 'M' && logSnap[i].kind != 'U') continue;
+                if (pos + 28 >= sizeof(missStr)) {
+                    note("wake-miss[%u]: [%s]", chunkIdx++, missStr);
+                    pos = 0;
+                    missStr[0] = '\0';
+                }
                 const int n = snprintf(missStr + pos, sizeof(missStr) - pos, "%s%c:%llu+%u",
                                        pos ? " " : "", logSnap[i].kind,
                                        (unsigned long long)logSnap[i].block, logSnap[i].count);
                 if (n > 0) pos += size_t(n) < sizeof(missStr) - pos ? size_t(n) : sizeof(missStr) - pos - 1;
                 ++shown;
             }
-            if (pos > 0) note("wake-miss: [%s]", missStr);
+            if (pos > 0) note("wake-miss[%u]: [%s]", chunkIdx, missStr);
             publishWakeHotRanges();
         }
         sm8750_usbhost_set_wake_step(33);
@@ -1950,9 +2058,33 @@ IOReturn ErhaiUsbDiskProxy::setProperties(OSObject *properties) {
             rem -= chunk;
         }
     }
-    if (accepted > 0) IOLockWakeup(fLock, &fWorkerWait, true);
+    // Queue +/-64 KiB neighbor read-ahead into SmallLruPool (pad=1; never pollutes PinPool or WakeHotSet).
+    uint32_t neighborAdded = 0;
+    for (unsigned i = 0; i < n && fWarmCount < kWakeHotMaxRanges && neighborAdded < 1024u; ++i) {
+        if (!isValidWarmRange(fSaved->blockSize, fSaved->totalBlocks, in[i].block, in[i].count)) continue;
+        const uint64_t loStart = in[i].block > kWakeNeighborSectors ? in[i].block - kWakeNeighborSectors : 0ull;
+        const uint64_t loLen = in[i].block - loStart;
+        if (loLen > 0 && isValidWarmRange(fSaved->blockSize, fSaved->totalBlocks, loStart, loLen) && fWarmCount < kWakeHotMaxRanges) {
+            fWarmQueue[fWarmTail] = WakeHotRange{loStart, uint32_t(loLen), 1u};
+            fWarmTail = (fWarmTail + 1u) % kWakeHotMaxRanges;
+            ++fWarmCount;
+            ++neighborAdded;
+        }
+        const uint64_t hiStart = in[i].block + in[i].count;
+        if (hiStart > in[i].block && fSaved->totalBlocks > hiStart && fWarmCount < kWakeHotMaxRanges) {
+            const uint64_t hiAvail = fSaved->totalBlocks - hiStart;
+            const uint64_t hiLen = (hiAvail < kWakeNeighborSectors ? hiAvail : kWakeNeighborSectors) & ~uint64_t(kCacheSectorsPerPage - 1u);
+            if (hiLen > 0 && isValidWarmRange(fSaved->blockSize, fSaved->totalBlocks, hiStart, hiLen)) {
+                fWarmQueue[fWarmTail] = WakeHotRange{hiStart, uint32_t(hiLen), 1u};
+                fWarmTail = (fWarmTail + 1u) % kWakeHotMaxRanges;
+                ++fWarmCount;
+                ++neighborAdded;
+            }
+        }
+    }
+    if (accepted > 0 || neighborAdded > 0) IOLockWakeup(fLock, &fWorkerWait, true);
     IOLockUnlock(fLock);
-    note("wake-warm: queued %u slice(s) from %u range(s)", accepted, n);
+    note("wake-warm: queued %u slice(s) + %u neighbor(s) from %u range(s)", accepted, neighborAdded, n);
     return kIOReturnSuccess;
 }
 
@@ -2012,9 +2144,16 @@ void ErhaiUsbDiskProxy::workerMain(void *arg, wait_result_t) {
             self->runCandidateVerify();
         } else if (popWarm) {
             bool already = false;
+            int32_t chkSlots[kCacheMaxReadPages] = {};
+            uint32_t chkPages = 0;
             IOSimpleLockLock(self->fCacheLock);
-            already = self->fCache.lookupAllPinOnly(warmItem.block, warmItem.count);
-            if (already) ++self->fCache.warmDone;
+            if (warmItem.pad == 1u) {
+                already = self->fCache.lookupAll(warmItem.block, warmItem.count, chkSlots, chkPages);
+                if (already) self->fCache.unpinSlots(chkSlots, chkPages);
+            } else {
+                already = self->fCache.lookupAllPinOnly(warmItem.block, warmItem.count);
+                if (already) ++self->fCache.warmDone;
+            }
             IOSimpleLockUnlock(self->fCacheLock);
             if (!already) {
                 const size_t bytes = size_t(warmItem.count) * 512u;
@@ -2039,9 +2178,11 @@ void ErhaiUsbDiskProxy::workerMain(void *arg, wait_result_t) {
                             md->complete();
                             md->release();
                         } else {
-                            IOSimpleLockLock(self->fCacheLock);
-                            ++self->fCache.warmDone;
-                            IOSimpleLockUnlock(self->fCacheLock);
+                            if (warmItem.pad == 0u) {
+                                IOSimpleLockLock(self->fCacheLock);
+                                ++self->fCache.warmDone;
+                                IOSimpleLockUnlock(self->fCacheLock);
+                            }
                             IOLockUnlock(self->fLock);
                         }
                     } else {

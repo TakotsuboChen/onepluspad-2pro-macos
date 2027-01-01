@@ -142,12 +142,12 @@ int main() {
     assert(!pm.onUnexpectedDisconnect());
     assert(!pm.isReadyForVbusCut());
 
-    // WakeReadCache v3 tests (PinPool 64 MiB + SmallLruPool 512 MiB + WakeHotSet + missing-hot refill).
+    // WakeReadCache v4 tests (PinPool 64 MiB + SmallLruPool 512 MiB + WritePool 64 MiB + WakeHotSet + missing-hot refill).
     std::vector<CacheSlot> table(kCacheSlots);
     std::vector<uint64_t> hotTable(kWakeHotCap);
     std::vector<uint8_t> slotTag(kCacheSlots, 0);
     WakeReadCacheMeta c;
-    c.attach(table.data(), hotTable.data(), true);
+    c.attach(table.data(), hotTable.data(), true, true);
 
     // Basic alignment, warm validation & overlap checks.
     assert(isCacheableRange(512, 0, 8));
@@ -299,6 +299,65 @@ int main() {
     assert(c.lookupAllPinOnly(col[0] * 8, 8));
     assert(!c.lookupAllPinOnly(col[1] * 8, 8));
     assert(c.lookupAllPinOnly(col[4] * 8, 8));
+
+    // WritePool write-through tests: concurrent unrelated writes do not abort each other,
+    // overlapping writes drop the older token, failed writes discard cleanly, and bulk <= 256 KiB
+    // writes hit lookupAll() without evicting SmallLruPool or PinPool.
+    c.resetAll();
+    const uint64_t bulkWriteBlock = 50072848ull;
+    const uint64_t bulkWritePage = bulkWriteBlock / kCacheSectorsPerPage;
+    c.invalidateRange(bulkWriteBlock, kCacheMaxReadSectors);
+    const uint64_t tokA = c.writeEpoch;
+    int32_t wSlotA = c.beginWriteThrough(bulkWritePage, tokA);
+    assert(wSlotA >= 0 && WakeReadCacheMeta::isWriteSlot(wSlotA));
+    // Unrelated concurrent write on another page bumps writeEpoch, must NOT cancel tokA.
+    c.invalidateRange(bulkWriteBlock + 1024, 8);
+    const uint64_t tokB = c.writeEpoch;
+    int32_t wSlotB = c.beginWriteThrough(bulkWritePage + 128, tokB);
+    assert(wSlotB >= 0 && WakeReadCacheMeta::isWriteSlot(wSlotB));
+    assert(c.finishWriteThrough(wSlotA, bulkWritePage, tokA, true));
+    assert(c.finishWriteThrough(wSlotB, bulkWritePage + 128, tokB, true));
+    assert(c.writeValid == 2 && c.writeFills == 2 && c.pinValid == 0 && c.lruValid == 0);
+    assert(c.lookupAll(bulkWriteBlock, 8, slots, nPages) && nPages == 1 && WakeReadCacheMeta::isWriteSlot(slots[0]));
+    c.unpinSlots(slots, nPages);
+
+    // Failed write discards slot without publishing stale data.
+    c.invalidateRange(bulkWriteBlock + 2048, 8);
+    const uint64_t tokFail = c.writeEpoch;
+    int32_t wFail = c.beginWriteThrough(bulkWritePage + 256, tokFail);
+    assert(wFail >= 0);
+    assert(!c.finishWriteThrough(wFail, bulkWritePage + 256, tokFail, false));
+    assert(!c.lookupAll(bulkWriteBlock + 2048, 8, slots, nPages));
+
+    // Overlapping newer write marks in-flight write InvalidatePending and skips duplicating pageIdx;
+    // when older write completes it must return false and free the slot back to Empty.
+    c.invalidateRange(bulkWriteBlock, 8);
+    const uint64_t tokOld = c.writeEpoch;
+    int32_t wOld = c.beginWriteThrough(bulkWritePage, tokOld);
+    assert(wOld >= 0);
+    c.invalidateRange(bulkWriteBlock, 8);
+    const uint64_t tokSkip = c.writeEpoch;
+    assert(c.beginWriteThrough(bulkWritePage, tokSkip) < 0);
+    assert(table[wOld].state == CacheSlotState::InvalidatePending);
+    assert(!c.finishWriteThrough(wOld, bulkWritePage, tokOld, true));
+    assert(table[wOld].state == CacheSlotState::Empty);
+    assert(!c.lookupAll(bulkWriteBlock, 8, slots, nPages));
+    // Subsequent write after old completion caches cleanly.
+    c.invalidateRange(bulkWriteBlock, 8);
+    const uint64_t tokNew = c.writeEpoch;
+    int32_t wNew = c.beginWriteThrough(bulkWritePage, tokNew);
+    assert(wNew >= 0 && c.finishWriteThrough(wNew, bulkWritePage, tokNew, true));
+    assert(c.lookupAll(bulkWriteBlock, 8, slots, nPages) && nPages == 1 && slots[0] == wNew);
+    c.unpinSlots(slots, nPages);
+
+    // Hot page write-through lands directly in PinPool.
+    c.markHotRange(bulkWriteBlock + 4096, 8);
+    c.invalidateRange(bulkWriteBlock + 4096, 8);
+    const uint64_t tokHot = c.writeEpoch;
+    int32_t wHot = c.beginWriteThrough(bulkWritePage + 512, tokHot);
+    assert(wHot >= 0 && WakeReadCacheMeta::isPinSlot(wHot));
+    assert(c.finishWriteThrough(wHot, bulkWritePage + 512, tokHot, true));
+    assert(c.lookupAllPinOnly(bulkWriteBlock + 4096, 8));
 
     // Wake op log & reset.
     c.beginWakeWindow();
