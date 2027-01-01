@@ -745,8 +745,8 @@ IOHIDEvent *Sm8750AlsService::makeEvent() const
   sensors_colour_xyz(kelvin, lux, xyz);
   IOHIDEvent *ev = IOHIDEvent::ambientLightSensorEvent(now, lux_, kIOHIDEventColorSpaceXYZ, xyz[0], xyz[1], xyz[2]);
   if (ev) {
-    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorColorTemperature, kelvin);
-    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorIlluminance, lux);
+    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorColorTemperature, kelvin, 0);
+    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorIlluminance, lux, 0);
   }
   return ev;
 }
