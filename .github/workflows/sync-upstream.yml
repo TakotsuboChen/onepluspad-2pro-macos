@@ -127,7 +127,11 @@ jobs:
           NEW_EXT=$(git rev-parse HEAD)
           NEED_RELEASE=false
           if [ -n "$UP_TAG" ]; then
-            if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '[.[][] | (.body // "") + "\n" + (.name // "")] | join("\n")' | grep -qF "\`${UP_TAG}\`"; then
+            RELS_FILE=$(mktemp)
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELS_FILE"
+            HAS_RELEASE=$(python3 -c 'import json, sys; needle = sys.argv[2]; pages = json.load(open(sys.argv[1], encoding="utf-8")); print("true" if any(needle in ((r.get("body") or "") + "\n" + (r.get("name") or "")) for p in pages for r in p) else "false")' "$RELS_FILE" "\`${UP_TAG}\`")
+            rm -f "$RELS_FILE"
+            if [ "$HAS_RELEASE" != "true" ]; then
               NEED_RELEASE=true
             fi
           fi
