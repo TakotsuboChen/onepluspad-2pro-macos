@@ -23,6 +23,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
+#include <mach/vm_param.h>  // max_mem
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <sys/kauth.h>
@@ -507,8 +508,10 @@ public:
     bool fCacheLruReady = false;
     bool fCacheWriteReady = false;
     CacheSlot *fCacheSlots = nullptr;
+    uint32_t fCacheSlotsCap = 0;
+    uint32_t fCacheChunksTotal = 0;
     uint64_t *fHotSet = nullptr;
-    uint8_t *fCacheChunks[kCacheNumChunks] = {};
+    uint8_t *fCacheChunks[kMaxCacheNumChunks] = {};
     WakeReadCacheMeta fCache = {};
     WakeHotRange *fWarmQueue = nullptr;
     uint32_t fWarmHead = 0, fWarmTail = 0, fWarmCount = 0;
@@ -614,7 +617,7 @@ public:
     }
 
     void promoteSlotToPin(int32_t srcIdx) {
-        if (!fCacheReady || !fCacheLock || WakeReadCacheMeta::isPinSlot(srcIdx)) return;
+        if (!fCacheReady || !fCacheLock || fCache.isPinSlot(srcIdx)) return;
         IOSimpleLockLock(fCacheLock);
         const CacheSlot &srcSlot = fCache.slots[srcIdx];
         if (srcSlot.state != CacheSlotState::Valid || srcSlot.pin == 0) {
@@ -1067,59 +1070,64 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
         uint32_t cacheEn = 1;
         PE_parse_boot_argn("erhai-usb-wake-cache", &cacheEn, sizeof(cacheEn));
         if (cacheEn != 0) {
-            fCacheSlots = static_cast<CacheSlot *>(IOMallocZero(size_t(kCacheSlots) * sizeof(CacheSlot)));
+            const bool largeRam = (max_mem >= (10ull << 30));
+            const uint32_t targetPin = largeRam ? kLgPinNumChunks : kStdPinNumChunks;
+            const uint32_t targetLru = largeRam ? kLgLruNumChunks : kStdLruNumChunks;
+            const uint32_t targetWrite = largeRam ? kLgWriteNumChunks : kStdWriteNumChunks;
+            const uint32_t slotCap = (targetPin + targetLru + targetWrite) * kCacheChunkPages;
+            fCacheSlots = static_cast<CacheSlot *>(IOMallocZero(size_t(slotCap) * sizeof(CacheSlot)));
+            fCacheSlotsCap = fCacheSlots ? slotCap : 0u;
             fHotSet = static_cast<uint64_t *>(IOMallocZero(size_t(kWakeHotCap) * sizeof(uint64_t)));
             fWarmQueue = static_cast<WakeHotRange *>(IOMallocZero(size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)));
-            bool pinOk = (fCacheSlots != nullptr && fHotSet != nullptr && fWarmQueue != nullptr);
-            for (uint32_t i = 0; pinOk && i < kPinNumChunks; ++i) {
-                fCacheChunks[i] = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
-                if (!fCacheChunks[i]) {
-                    note("wake-cache: PinPool alloc failed at %u/%u; disabled", i, kPinNumChunks);
-                    pinOk = false;
+            bool baseOk = (fCacheSlots != nullptr && fHotSet != nullptr && fWarmQueue != nullptr);
+            uint32_t gotPin = 0, gotLru = 0, gotWrite = 0;
+            for (uint32_t i = 0; baseOk && i < targetPin; ++i) {
+                uint8_t *chunk = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
+                if (!chunk) break;
+                fCacheChunks[gotPin++] = chunk;
+            }
+            const uint32_t pinChunks = (gotPin >= kStdPinNumChunks) ? floorPow2(gotPin) : 0u;
+            for (uint32_t i = pinChunks; i < gotPin; ++i) {
+                IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes);
+                fCacheChunks[i] = nullptr;
+            }
+            if (pinChunks > 0) {
+                for (uint32_t i = 0; i < targetLru; ++i) {
+                    uint8_t *chunk = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
+                    if (!chunk) break;
+                    fCacheChunks[pinChunks + gotLru++] = chunk;
                 }
             }
-            bool lruOk = pinOk;
-            for (uint32_t i = kPinNumChunks; lruOk && i < kPinNumChunks + kLruNumChunks; ++i) {
-                fCacheChunks[i] = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
-                if (!fCacheChunks[i]) {
-                    note("wake-cache: SmallLruPool alloc stopped at %u/%u; PinPool only", i - kPinNumChunks, kLruNumChunks);
-                    lruOk = false;
+            const uint32_t lruChunks = floorPow2(gotLru);
+            for (uint32_t i = lruChunks; i < gotLru; ++i) {
+                IOFree(fCacheChunks[pinChunks + i], size_t(kCacheChunkPages) * kCachePageBytes);
+                fCacheChunks[pinChunks + i] = nullptr;
+            }
+            if (pinChunks > 0) {
+                for (uint32_t i = 0; i < targetWrite; ++i) {
+                    uint8_t *chunk = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
+                    if (!chunk) break;
+                    fCacheChunks[pinChunks + lruChunks + gotWrite++] = chunk;
                 }
             }
-            if (!lruOk) {
-                for (uint32_t i = kPinNumChunks; i < kPinNumChunks + kLruNumChunks; ++i) {
-                    if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
-                }
+            const uint32_t writeChunks = floorPow2(gotWrite);
+            for (uint32_t i = writeChunks; i < gotWrite; ++i) {
+                IOFree(fCacheChunks[pinChunks + lruChunks + i], size_t(kCacheChunkPages) * kCachePageBytes);
+                fCacheChunks[pinChunks + lruChunks + i] = nullptr;
             }
-            bool writeOk = pinOk;
-            for (uint32_t i = kPinNumChunks + kLruNumChunks; writeOk && i < kCacheNumChunks; ++i) {
-                fCacheChunks[i] = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
-                if (!fCacheChunks[i]) {
-                    note("wake-cache: WritePool alloc stopped at %u/%u; disabled", i - (kPinNumChunks + kLruNumChunks), kWriteNumChunks);
-                    writeOk = false;
-                }
-            }
-            if (!writeOk) {
-                for (uint32_t i = kPinNumChunks + kLruNumChunks; i < kCacheNumChunks; ++i) {
-                    if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
-                }
-            }
-            if (pinOk) {
-                fCache.attach(fCacheSlots, fHotSet, lruOk, writeOk);
+            if (pinChunks > 0) {
+                fCacheChunksTotal = pinChunks + lruChunks + writeChunks;
+                fCache.attach(fCacheSlots, fHotSet, pinChunks, lruChunks, writeChunks);
                 fCacheReady = true;
-                fCacheLruReady = lruOk;
-                fCacheWriteReady = writeOk;
-                note("wake-cache v4: pin=%u MiB lru=%u MiB write=%u MiB (4-way)",
-                     (kPinSlots * kCachePageBytes) >> 20,
-                     lruOk ? ((kLruSlots * kCachePageBytes) >> 20) : 0u,
-                     writeOk ? ((kWriteSlots * kCachePageBytes) >> 20) : 0u);
+                fCacheLruReady = (lruChunks > 0);
+                fCacheWriteReady = (writeChunks > 0);
+                note("wake-cache v5: pin=%u MiB lru=%u MiB write=%u MiB maxMem=%llu MiB (4-way)",
+                     pinChunks, lruChunks, writeChunks, (unsigned long long)(max_mem >> 20));
             } else {
-                for (uint32_t i = 0; i < kCacheNumChunks; ++i) {
-                    if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
-                }
+                note("wake-cache: PinPool alloc failed (%u/%u); disabled", gotPin, targetPin);
                 if (fWarmQueue) { IOFree(fWarmQueue, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)); fWarmQueue = nullptr; }
                 if (fHotSet) { IOFree(fHotSet, size_t(kWakeHotCap) * sizeof(uint64_t)); fHotSet = nullptr; }
-                if (fCacheSlots) { IOFree(fCacheSlots, size_t(kCacheSlots) * sizeof(CacheSlot)); fCacheSlots = nullptr; }
+                if (fCacheSlots) { IOFree(fCacheSlots, size_t(fCacheSlotsCap) * sizeof(CacheSlot)); fCacheSlots = nullptr; fCacheSlotsCap = 0u; }
             }
         } else {
             note("wake-cache: disabled (erhai-usb-wake-cache=0)");
@@ -1254,12 +1262,13 @@ void ErhaiUsbDiskProxy::free() {
     if (fQueue) IOFree(fQueue, kQueueCap * sizeof(QueuedIo));
     if (fWraps) IOFree(fWraps, kWrapCap * sizeof(WrapSlot));
     if (fWarmMd) { fWarmMd->complete(); fWarmMd->release(); fWarmMd = nullptr; }
-    for (uint32_t i = 0; i < kCacheNumChunks; ++i) {
+    for (uint32_t i = 0; i < fCacheChunksTotal; ++i) {
         if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
     }
+    fCacheChunksTotal = 0;
     if (fWarmQueue) { IOFree(fWarmQueue, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)); fWarmQueue = nullptr; }
     if (fHotSet) { IOFree(fHotSet, size_t(kWakeHotCap) * sizeof(uint64_t)); fHotSet = nullptr; }
-    if (fCacheSlots) { IOFree(fCacheSlots, size_t(kCacheSlots) * sizeof(CacheSlot)); fCacheSlots = nullptr; }
+    if (fCacheSlots) { IOFree(fCacheSlots, size_t(fCacheSlotsCap) * sizeof(CacheSlot)); fCacheSlots = nullptr; fCacheSlotsCap = 0; }
     if (fCacheLock) IOSimpleLockFree(fCacheLock);
     if (fSlotLock) IOSimpleLockFree(fSlotLock);
     if (fLock) IOLockFree(fLock);
@@ -1309,6 +1318,24 @@ IOReturn ErhaiUsbDiskProxy::dispatchDirectLocked(IOMemoryDescriptor *buffer, UIn
     }
     fWrapFree = w->next;
     const uint64_t seq = ++fOpSeq;
+    w->used = true;
+    w->opSeq = seq;
+    w->orig = comp;
+    const uint32_t inf = ++fPm.inFlight;
+    OpRec &rec = fOpRing[(seq - 1) % kOpRingCap];
+    rec.seq = seq;
+    rec.block = block;
+    rec.count = count;
+    rec.bytes = buffer ? buffer->getLength() : 0;
+    rec.dir = buffer ? uint32_t(buffer->getDirection()) : 0;
+    rec.hasAttr = attributes ? 1u : 0u;
+    rec.inFlight = inf;
+    rec.rc = 0;
+    rec.done = 0;
+    rec.doneRc = 0;
+    IOSimpleLockUnlock(fSlotLock);
+    // Perform cache reservation and write-through byte copies outside fSlotLock so
+    // completion interrupt handlers never spin waiting on memcpy.
     const bool cacheRead = fCacheReady && fCacheLock && fSaved &&
                            isCacheableRange(fSaved->blockSize, block, count) &&
                            buffer && buffer->getDirection() == kIODirectionIn &&
@@ -1358,22 +1385,6 @@ IOReturn ErhaiUsbDiskProxy::dispatchDirectLocked(IOMemoryDescriptor *buffer, UIn
     if (cacheWrite) {
         for (uint32_t i = 0; i < writePages; ++i) w->writeSlots[i] = writeSlots[i];
     }
-    w->used = true;
-    w->opSeq = seq;
-    w->orig = comp;
-    const uint32_t inf = ++fPm.inFlight;
-    OpRec &rec = fOpRing[(seq - 1) % kOpRingCap];
-    rec.seq = seq;
-    rec.block = block;
-    rec.count = count;
-    rec.bytes = buffer ? buffer->getLength() : 0;
-    rec.dir = buffer ? uint32_t(buffer->getDirection()) : 0;
-    rec.hasAttr = attributes ? 1u : 0u;
-    rec.inFlight = inf;
-    rec.rc = 0;
-    rec.done = 0;
-    rec.doneRc = 0;
-    IOSimpleLockUnlock(fSlotLock);
     updateMax(&fStatMaxInFlight, inf);
     updateMax(&fStatTickPeak, inf);
     updateMax64(&fStatMaxBytes, rec.bytes);
@@ -1486,8 +1497,8 @@ IOReturn ErhaiUsbDiskProxy::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
                     }
                     uint32_t nLru = 0, nWrite = 0;
                     for (uint32_t i = 0; i < hitPages; ++i) {
-                        if (!WakeReadCacheMeta::isPinSlot(hitSlots[i])) {
-                            if (WakeReadCacheMeta::isWriteSlot(hitSlots[i])) ++nWrite;
+                        if (!fCache.isPinSlot(hitSlots[i])) {
+                            if (fCache.isWriteSlot(hitSlots[i])) ++nWrite;
                             else ++nLru;
                             promoteSlotToPin(hitSlots[i]);
                         }
@@ -1932,7 +1943,7 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
             for (uint32_t i = 0; i < wN; ++i) logSnap[i] = fCache.wakeLog[i];
             IOSimpleLockUnlock(fCacheLock);
             note("wake-cache: h=%u m=%u w=%u u=%u pin=%u/%u lru=%u wp=%u wf=%llu wh=%llu hot=%u prom=%llu fills=%llu bulk=%llu",
-                 wHits, wMiss, wWr, wUnc, pVal, kPinSlots, lVal, wrVal,
+                 wHits, wMiss, wWr, wUnc, pVal, fCache.pinSlots, lVal, wrVal,
                  (unsigned long long)cWrFills, (unsigned long long)cWrHits,
                  hCnt, (unsigned long long)cProm, (unsigned long long)cFills, (unsigned long long)cBulk);
             char missStr[180];
@@ -2058,7 +2069,7 @@ IOReturn ErhaiUsbDiskProxy::setProperties(OSObject *properties) {
             rem -= chunk;
         }
     }
-    // Queue +/-64 KiB neighbor read-ahead into SmallLruPool (pad=1; never pollutes PinPool or WakeHotSet).
+    // Queue +/-128 KiB neighbor read-ahead into SmallLruPool (pad=1; never pollutes PinPool or WakeHotSet).
     uint32_t neighborAdded = 0;
     for (unsigned i = 0; i < n && fWarmCount < kWakeHotMaxRanges && neighborAdded < 1024u; ++i) {
         if (!isValidWarmRange(fSaved->blockSize, fSaved->totalBlocks, in[i].block, in[i].count)) continue;

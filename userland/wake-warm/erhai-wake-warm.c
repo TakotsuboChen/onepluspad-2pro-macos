@@ -5,6 +5,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
+#include <glob.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +17,65 @@
 static const char *kStatePath = "/var/db/erhai-wake-hot.bin";
 static const char *kStateTmp  = "/var/db/erhai-wake-hot.bin.tmp";
 static const size_t kMaxBytes = 4096u * 16u;
+static const size_t kCritChunk = 65536u;
+static const size_t kCritMaxFile = 8u * 1024u * 1024u;
+static volatile sig_atomic_t g_stop = 0;
+
+static const char *const kCriticalFiles[] = {
+    "/private/etc/pam.d/screensaver",
+    "/private/etc/pam.d/other",
+    "/private/var/db/SystemKey",
+    "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow",
+    "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow/..namedfork/rsrc",
+    "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+    "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter/..namedfork/rsrc",
+    "/usr/lib/dyld",
+    "/usr/lib/dyld/..namedfork/rsrc",
+};
+
+static void on_stop_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static size_t prefetch_one_file(const char *path, uint8_t *buf) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+#ifdef F_NOCACHE
+    (void)fcntl(fd, F_NOCACHE, 1);
+#endif
+    size_t total = 0;
+    while (total < kCritMaxFile) {
+        ssize_t n = pread(fd, buf, kCritChunk, (off_t)total);
+        if (n <= 0) break;
+        total += (size_t)n;
+        if ((size_t)n < kCritChunk) break;
+    }
+    close(fd);
+    return total;
+}
+
+static void warm_critical_files(void) {
+    uint8_t *buf = (uint8_t *)malloc(kCritChunk);
+    if (!buf) return;
+    size_t files = 0, bytes = 0;
+    for (size_t i = 0; i < sizeof(kCriticalFiles) / sizeof(kCriticalFiles[0]); ++i) {
+        size_t n = prefetch_one_file(kCriticalFiles[i], buf);
+        if (n > 0) { ++files; bytes += n; }
+    }
+    glob_t g;
+    memset(&g, 0, sizeof(g));
+    if (glob("/Users/*/Library/Keychains/login.keychain-db", 0, NULL, &g) == 0) {
+        for (size_t i = 0; i < g.gl_pathc; ++i) {
+            size_t n = prefetch_one_file(g.gl_pathv[i], buf);
+            if (n > 0) { ++files; bytes += n; }
+        }
+        globfree(&g);
+    }
+    free(buf);
+    fprintf(stderr, "erhai-wake-warm: prefetched %zu critical file(s) (%zu KiB)\n", files, bytes / 1024u);
+    fflush(stderr);
+}
 
 static io_service_t find_proxy(int wait_sec) {
     for (int i = 0; i <= wait_sec; ++i) {
@@ -132,16 +193,26 @@ int main(int argc, char **argv) {
         return rc >= 0 ? 0 : 1;
     }
     (void)warm_from_file(svc, kStatePath);
+    warm_critical_files();
     if (do_warm_only) {
         IOObjectRelease(svc);
         return 0;
     }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
     uint64_t last_gen = read_hot_gen(svc);
-    for (;;) {
+    while (!g_stop) {
         sleep(20);
         uint64_t gen = read_hot_gen(svc);
         if (gen > last_gen) {
             if (save_to_file(svc, kStatePath, kStateTmp) > 0) last_gen = gen;
         }
     }
+    (void)save_to_file(svc, kStatePath, kStateTmp);
+    IOObjectRelease(svc);
+    return 0;
 }
