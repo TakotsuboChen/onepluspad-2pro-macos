@@ -4,6 +4,7 @@
 #include <string.h>
 #include <vector>
 #include "UsbDiskProxyCore.h"
+#include "WakeReadCache.h"
 
 using namespace erhaiusbproxy;
 
@@ -140,6 +141,123 @@ int main() {
     pm.finishReplay();
     assert(!pm.onUnexpectedDisconnect());
     assert(!pm.isReadyForVbusCut());
+
+    // WakeReadCache tests.
+    std::vector<CacheSlot> table(kCacheSlots);
+    std::vector<uint8_t> pool(size_t(kCacheSlots) * kCachePageBytes, 0);
+    auto slotPtr = [&](int32_t s) -> uint8_t * { return pool.data() + size_t(s) * kCachePageBytes; };
+    WakeReadCacheMeta c;
+    c.attach(table.data());
+
+    // Basic alignment & overlap checks.
+    assert(isCacheableRange(512, 0, 8));
+    assert(isCacheableRange(512, 1024, kCacheMaxReadSectors));
+    assert(!isCacheableRange(512, 1, 8));
+    assert(!isCacheableRange(512, 0, 7));
+    assert(!isCacheableRange(512, 0, 0));
+    assert(!isCacheableRange(512, 0, kCacheMaxReadSectors + 8));
+    assert(!isCacheableRange(4096, 0, 8));
+    assert(rangesOverlap(100, 8, 107, 1));
+    assert(!rangesOverlap(100, 8, 108, 8));
+    assert(rangesOverlap(100, 8, 99, 2));
+    assert(rangesOverlap(UINT64_MAX - 2, 8, 10, 8));
+
+    // Fill 4 consecutive pages (LBA 800..831).
+    uint64_t ep = c.writeEpoch;
+    for (uint64_t i = 0; i < 4; ++i) {
+        int32_t s = c.beginFill(100 + i, ep);
+        assert(s >= 0);
+        memset(slotPtr(s), int(0x10 + i), kCachePageBytes);
+        assert(c.finishFill(s, 100 + i, ep, true));
+    }
+    assert(c.validCount == 4 && c.fills == 4);
+
+    // Duplicate fill is skipped cleanly.
+    assert(c.beginFill(101, ep) < 0);
+
+    // Full multi-page lookup hits & pins; partial miss returns false without bumping validCount.
+    int32_t slots[kCacheMaxReadPages] = {};
+    uint32_t nPages = 0;
+    assert(c.lookupAll(800, 32, slots, nPages) && nPages == 4);
+    assert(slotPtr(slots[0])[0] == 0x10 && slotPtr(slots[3])[0] == 0x13);
+    assert(table[slots[1]].pin == 1);
+    c.unpinSlots(slots, nPages);
+    assert(table[slots[1]].pin == 0);
+    assert(!c.lookupAll(800, 40, slots, nPages) && nPages == 0);
+
+    // Partial-sector write invalidates overlapping 4 KiB page only.
+    c.invalidateRange(810, 1);  // touches page 101 (808..815)
+    assert(c.validCount == 3 && c.invals == 1);
+    assert(!c.lookupAll(800, 32, slots, nPages));
+    assert(c.lookupAll(800, 8, slots, nPages) && nPages == 1);
+    c.unpinSlots(slots, nPages);
+    assert(c.lookupAll(816, 16, slots, nPages) && nPages == 2);
+    c.unpinSlots(slots, nPages);
+
+    // Concurrent write during pinned read marks InvalidatePending and frees on unpin.
+    assert(c.lookupAll(800, 8, slots, nPages) && nPages == 1);
+    assert(table[slots[0]].pin == 1);
+    c.invalidateRange(800, 8);
+    assert(table[slots[0]].state == CacheSlotState::InvalidatePending && table[slots[0]].pin == 1);
+    c.unpinSlots(slots, nPages);
+    assert(table[slots[0]].state == CacheSlotState::Empty && table[slots[0]].pin == 0);
+
+    // Concurrent write during Filling sets InvalidatePending and discards stale read.
+    ep = c.writeEpoch;
+    int32_t sRace = c.beginFill(101, ep);
+    assert(sRace >= 0);
+    c.invalidateRange(808, 8);
+    assert(table[sRace].state == CacheSlotState::InvalidatePending);
+    assert(!c.finishFill(sRace, 101, ep, true));
+    assert(table[sRace].state == CacheSlotState::Empty);
+    assert(!c.lookupAll(808, 8, slots, nPages));
+
+    // Huge write (> half cache) invalidates everything cleanly.
+    c.invalidateRange(0, uint64_t(kCacheSlots) * kCacheSectorsPerPage);
+    assert(c.validCount == 0);
+
+    // 2-way LRU eviction & pin protection: find 3 distinct pages hashing to the same set.
+    std::vector<uint64_t> col;
+    uint32_t targetSet = cacheHashPage(1);
+    for (uint64_t p = 1; col.size() < 3 && p < 1000000; ++p) {
+        if (cacheHashPage(p) == targetSet) col.push_back(p);
+    }
+    assert(col.size() == 3);
+    ep = c.writeEpoch;
+    for (int i = 0; i < 2; ++i) {
+        int32_t s = c.beginFill(col[i], ep);
+        assert(s >= 0);
+        assert(c.finishFill(s, col[i], ep, true));
+    }
+    // Pin both ways: eviction must be skipped cleanly.
+    int32_t pinA[kCacheMaxReadPages] = {}, pinB[kCacheMaxReadPages] = {};
+    uint32_t nA = 0, nB = 0;
+    assert(c.lookupAll(col[0] * 8, 8, pinA, nA) && nA == 1);
+    assert(c.lookupAll(col[1] * 8, 8, pinB, nB) && nB == 1);
+    assert(c.beginFill(col[2], ep) < 0);
+    c.unpinSlots(pinA, nA);
+    c.unpinSlots(pinB, nB);
+    // Touch col[0] so col[1] becomes LRU.
+    assert(c.lookupAll(col[0] * 8, 8, slots, nPages));
+    c.unpinSlots(slots, nPages);
+    int32_t sEvict = c.beginFill(col[2], ep);
+    assert(sEvict >= 0 && c.finishFill(sEvict, col[2], ep, true));
+    assert(c.lookupAll(col[0] * 8, 8, slots, nPages));
+    c.unpinSlots(slots, nPages);
+    assert(!c.lookupAll(col[1] * 8, 8, slots, nPages));
+    assert(c.lookupAll(col[2] * 8, 8, slots, nPages));
+    c.unpinSlots(slots, nPages);
+
+    // Wake op log & reset.
+    c.beginWakeWindow();
+    c.recordWakeOp('H', 800, 8);
+    c.recordWakeOp('M', 900, 16);
+    c.recordWakeOp('W', 1000, 8);
+    c.recordWakeOp('U', 1200, 600);
+    assert(c.wakeHits == 1 && c.wakeMisses == 1 && c.wakeWritesCur == 1 && c.wakeUncachedCur == 1);
+    assert(c.wakeLogCount == 4 && c.wakeHitBytes == 4096);
+    c.beginWakeWindow();
+    assert(c.wakeLogCount == 0 && c.wakeHits == 0 && c.hits == 1);
 
     puts("PROXY_CORE_HOST_PASS");
     return 0;
