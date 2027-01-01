@@ -1325,10 +1325,12 @@ IOReturn ErhaiUsbDiskProxy::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
                             break;
                         }
                     }
-                    uint32_t nPin = 0, nLru = 0;
+                    uint32_t nLru = 0;
                     for (uint32_t i = 0; i < hitPages; ++i) {
-                        if (WakeReadCacheMeta::isPinSlot(hitSlots[i])) ++nPin;
-                        else { ++nLru; promoteLruSlotToPin(hitSlots[i]); }
+                        if (!WakeReadCacheMeta::isPinSlot(hitSlots[i])) {
+                            ++nLru;
+                            promoteLruSlotToPin(hitSlots[i]);
+                        }
                     }
                     IOSimpleLockLock(fCacheLock);
                     fCache.unpinSlots(hitSlots, hitPages);
