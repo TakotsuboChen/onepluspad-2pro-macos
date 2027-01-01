@@ -660,6 +660,76 @@ class ExternalOtaTests(unittest.TestCase):
         self.assertNotEqual(k_default, k_v1)
         self.assertNotEqual(k_v1, k_v2)
 
+    @staticmethod
+    def _external_ufs_table():
+        model = layout.VARIANTS[layout.DEFAULT_MODEL]
+        fixed = [layout.Partition(p['number'], p['first'], p['last'], p['name'], p['type'], str(uuid.uuid4()).upper())
+                 for p in layout.protected(layout.DEFAULT_MODEL)]
+        user_start = model['super_last_lba'] + 1
+        user_last = user_start + layout.CFG['android_gib'] * layout.GIB // layout.SECTOR - 1
+        esp_start = layout.align(user_last + 1)
+        esp_last = esp_start + layout.GIB // layout.SECTOR - 1
+        nv_start = esp_last + 1
+        nv_last = nv_start + layout.CFG['macos_nvram_mib'] * layout.MIB // layout.SECTOR - 1
+        parts = fixed + [
+            layout.Partition(15, user_start, user_last, 'userdata', layout.ANDROID, str(uuid.uuid4()).upper()),
+            layout.Partition(16, esp_start, esp_last, 'macos_esp', layout.EFI, str(uuid.uuid4()).upper()),
+            layout.Partition(17, nv_start, nv_last, 'macos_nvram', layout.NVRAM, str(uuid.uuid4()).upper()),
+        ]
+        return layout.Table(layout.CFG['disk_sectors'], layout.CFG['disk_sectors'] - 6, str(uuid.uuid4()).upper(), parts)
+
+    def test_external_modes_skips_resize_without_internal_macos_partition(self):
+        inst = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+        inst.table = self._external_ufs_table()
+        inst.existing = 'external-macos'
+        inst.external_macos = dict(disk='/dev/sdg', device='/dev/sdg2', offset=4096, size=200 * layout.GIB, sector=512)
+        inst.external_usb_disk = dict(device='/dev/sdg', size=200 * layout.GIB, sector=512, guid='G')
+        inst.installed_layout = lambda: 'android-macos'
+        esp = dict(version=dict(version='27.1.2'), identity='OPD2413', android=True, state=None)
+        self.assertIsNone(inst.can_give('android-macos'))
+        self.assertEqual(inst.modes(esp), ['update', 'reinstall-macos', 'install-external', 'install', 'restore-android'])
+
+    def test_external_macos_data_mounts_external_apfs_directly(self):
+        inst = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+        inst.table = self._external_ufs_table()
+        inst.external_macos = dict(disk='/dev/sdg', device='/dev/sdg2', offset=4096, size=1024 * 4096, sector=512)
+        inst.path = lambda p: Path('/host') / str(p).lstrip('/')
+        inst.channel = mock.Mock()
+        loops = []
+        detached = []
+        inst.assembly = mock.Mock(return_value=dict(
+            MODULE='/opt/apfs.ko',
+            loop=lambda *a, **kw: (loops.append((a, kw)) or '/dev/loop7'),
+            detach=detached.append,
+        ))
+        with inst.macos_data() as mount_path:
+            self.assertEqual(mount_path, Path('/host') / tablet.DATA_MOUNT.lstrip('/'))
+        self.assertEqual(loops, [((Path('/host/dev/sdg'), 4096, 1024 * 4096), {'read_only': True})])
+        self.assertEqual(detached, ['/dev/loop7'])
+        cmds = [call.args[0] for call in inst.channel.run.call_args_list]
+        self.assertEqual(len(cmds), 2)
+        self.assertIn('mount -t apfs -o ro,vol=', cmds[0])
+        self.assertIn('/dev/loop7', cmds[0])
+        self.assertEqual(cmds[1], f'umount {tablet.DATA_MOUNT}')
+
+    def test_external_sizes_with_skips_internal_shares(self):
+        srv = setup_server.Server(lambda _line: None, release=dict(version='27.1.4'))
+        srv.mode = 'install'
+        srv.layout = None
+        srv.sizes = {}
+        srv.stopped = {}
+        srv.region = 'zh_CN'
+        srv.probe = mock.Mock(
+            table=self._external_ufs_table(),
+            external_macos=dict(disk='/dev/sdg', device='/dev/sdg2', offset=4096, size=200 * layout.GIB, sector=512),
+            installed_layout=lambda: 'android-macos',
+        )
+        expected = setup_server.shares(srv.planned('android-macos', {}), 'android-macos')
+        self.assertEqual(srv.sizes_with('android-macos'), expected)
+        screen = srv.layouts()
+        self.assertEqual(screen['screen'], 'layouts')
+        self.assertIn('android-macos', [opt['id'] for opt in screen['options']])
+
 
 if __name__ == '__main__':
     unittest.main()

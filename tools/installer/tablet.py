@@ -548,6 +548,8 @@ class TabletInstaller(main.Installer):
 
     def can_give(self, layout):
         """The system of LAYOUT before macOS that can give it space, (name, GiB, the least it keeps), or None."""
+        if self.external_macos is not None:
+            return None
         name, gib = list(shares(self.table, layout).items())[-2:][0]
         return (name, gib, LEAST_GIB[name]) if name != 'macos' and gib > LEAST_GIB[name] else None
 
@@ -560,10 +562,15 @@ class TabletInstaller(main.Installer):
     def macos_data(self):
         """The Data volume of the installed macOS, read-only."""
         assembly = self.assembly()
-        pages = system_disk.store_pages(self.table.part(MACOS_NAME).size)
-        first, size = system_disk.geometry(pages * system_disk.PAGE)[1]
-        device = assembly['loop'](self.path(self.macos_device()), (1 + system_disk.bitmap_blocks(pages)) * system_disk.PAGE + first,
-                                  size, read_only=True)
+        if self.external_macos is not None:
+            device = assembly['loop'](self.path(self.external_macos['disk']), self.external_macos['offset'],
+                                      self.external_macos['size'], read_only=True)
+        else:
+            pages = system_disk.store_pages(self.table.part(MACOS_NAME).size)
+            first, size = system_disk.geometry(pages * system_disk.PAGE)[1]
+            device = assembly['loop'](self.path(self.macos_device()),
+                                      (1 + system_disk.bitmap_blocks(pages)) * system_disk.PAGE + first,
+                                      size, read_only=True)
         try:
             self.channel.run(f'[ -d /sys/module/apfs ] || insmod {assembly["MODULE"]}; mkdir -p {DATA_MOUNT}; '
                              f'mount -t apfs -o ro,vol={build_volumes.VOLUME["Data"]} {device} {DATA_MOUNT}')

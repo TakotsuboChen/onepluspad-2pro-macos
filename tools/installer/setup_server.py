@@ -404,7 +404,7 @@ class Server(tablet.Events):
         """The GiB of Android and Linux with LAYOUT: chosen, the ones they have now, or the default."""
         if layout == self.layout and self.sizes:
             return self.sizes
-        if layout == self.present_layout():
+        if self.probe.external_macos is None and layout == self.present_layout():
             now = shares(self.probe.table, layout)
             if all(gib >= LEAST_GIB[system] for system, gib in now.items()):
                 return now
