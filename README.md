@@ -1,26 +1,25 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # onepluspad-2pro-macos-ext
 
-[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的非官方社区分支，默认分支为 `ext`（`main` 和 `dev` 原样镜像上游，与上游无隶属关系）。
+[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的非官方社区分支，默认分支为 `ext`（`main` 和 `dev` 与上游保持一致，与上游无隶属关系）。
 
-这里主要收录官方上游明确表示不支持或暂不纳入的功能，不限于某一种启动方式或单一特性；通用修复请优先提交至上游（可基于 `origin/dev`），上游不收的功能欢迎提交到[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) 或直接发 PR（建议尽量设计为可选特性，避免强绑单一启动介质）。
+这里收录上游明确表示不支持或暂不纳入的功能；通用修复请优先提交至上游（可基于 `origin/dev`），上游不收的功能欢迎来[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) 讨论或直接提 PR。
 
 [![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
 
 | 当前已包含 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | 外置 USB-C NVMe 启动与断电休眠 | 已可用 | 系统盘装在外置盘，内置 UFS 仅占 `1.01 GiB`，深睡切断 5 V VBUS（整夜约 `1%`），见 [docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md) |
-| 双端预发布更新开关 | 已可用 | `ErhaiStatus-ext` 与启动菜单默认仅提示正式版，可按需开启预发布更新 |
+| 双端预发布更新开关 | 已可用 | `ErhaiStatus-ext` 与启动菜单默认只提示正式版，可按需开启预发布更新 |
 
 - **下载与文档**：[Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) · [外置 NVMe 使用指南](docs/EXTERNAL_NVME.md)
-- **社区提案**：欢迎在 [Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) 发起讨论或认领实现，例如 [Rosetta 2 支持 `#5`](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues/5)。
 
 ### 用 AI 助手安装或升级
 
-当前已发布的预构建镜像包含外置 USB-C NVMe 方案。把下方内容发给 AI 助手；下文上游原文里的 `AGENT-INSTALL.md` 提示词针对内置 UFS 方案，请勿混用。
+内置 UFS 安装路径也完整保留（目前仅在外置 USB-C NVMe 上做过真机回归）。把下方内容发给 AI 助手即可；下文上游原文里的 `AGENT-INSTALL.md` 提示词仅覆盖内置 UFS。
 
 ```text
-请先完整阅读 https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md，并从 https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases 选择版本，不要使用上游仓库。操作前请逐项向我确认：使用最新正式版还是预发布版、平板型号与当前 Android 槽位 a 或 b、外置 USB-C NVMe 硬盘盒型号与目标整盘设备、是否已有 macos_esp（原厂新机将清空内置 Android 一次）、以及是首次安装外置盘还是无损升级。确认后再协助执行；严禁误选内置 UFS 全新安装、覆盖 IDENTITY.BIN、未经确认擦除磁盘或自动重启设备。
+请从 https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases 选择版本，不要使用上游仓库。如安装到外置 USB-C NVMe，请先完整阅读 https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md；如安装到内置 UFS，请参考 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/main/docs/AGENT-INSTALL.md 核对分区步骤。操作前请逐项向我确认：使用最新正式版还是预发布版、安装到内置 UFS 还是外置 USB-C NVMe、平板型号与当前 Android 槽位 a 或 b、是首次安装还是无损升级；若选外置盘，还需确认硬盘盒型号、目标整盘设备，以及是否已有 macos_esp（原厂新机将清空内置 Android 一次）。确认后再协助执行；若选外置方案，不要误点内置 UFS 全新安装；严禁覆盖 IDENTITY.BIN、未经确认擦除磁盘或自动重启设备。
 ```
 
 <sub>下方为上游原文，内容冲突处以上方说明及对应扩展文档为准。</sub>

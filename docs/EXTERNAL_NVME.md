@@ -56,7 +56,7 @@
 1. 从本仓库 [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) 下载 `installer.img`；
 2. 按上游 [`docs/INSTALL.md`](INSTALL.md#启动安装环境) 的步骤进入 `fastboot` 并临时启动 `installer.img`（`fastboot boot installer.img`）；
 3. 进入触控欢迎页后，**拔掉电脑数据线并插上外置 USB-C NVMe 硬盘盒**；安装环境会自动退出 gadget 切回 Host 模式，并在约 1.5–2 秒内自动刷新显示 **`外置 USB 安装`** 主按钮（若暂未出现请等待硬盘盒完成枚举）；
-4. 点击 **`外置 USB 安装`** 并核对确认页提示：已有 `macos_esp` + `macos_nvram` 的平板仅清空外置盘并保留内置 Android 数据；纯原厂新机（无 `macos_esp`）会同时列出清空一次 Android 数据；**切勿误选右侧 `开始`（内置 UFS 全新安装）**。
+4. 点击 **`外置 USB 安装`** 并核对确认页提示：已有 `macos_esp` + `macos_nvram` 的平板仅清空外置盘并保留内置 Android 数据；纯原厂新机（无 `macos_esp`）会同时列出清空一次 Android 数据；**装外置盘时不要误点右侧 `开始`（内置 UFS 全新安装）**。
 
 ---
 
