@@ -511,7 +511,7 @@ public:
     uint32_t fCacheSlotsCap = 0;
     uint32_t fCacheChunksTotal = 0;
     uint64_t *fHotSet = nullptr;
-    uint8_t *fCacheChunks[kMaxCacheNumChunks] = {};
+    uint8_t **fCacheChunks = nullptr;
     WakeReadCacheMeta fCache = {};
     WakeHotRange *fWarmQueue = nullptr;
     uint32_t fWarmHead = 0, fWarmTail = 0, fWarmCount = 0;
@@ -1079,7 +1079,8 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
             fCacheSlotsCap = fCacheSlots ? slotCap : 0u;
             fHotSet = static_cast<uint64_t *>(IOMallocZero(size_t(kWakeHotCap) * sizeof(uint64_t)));
             fWarmQueue = static_cast<WakeHotRange *>(IOMallocZero(size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)));
-            bool baseOk = (fCacheSlots != nullptr && fHotSet != nullptr && fWarmQueue != nullptr);
+            fCacheChunks = static_cast<uint8_t **>(IOMallocZero(size_t(kMaxCacheNumChunks) * sizeof(uint8_t *)));
+            bool baseOk = (fCacheSlots != nullptr && fHotSet != nullptr && fWarmQueue != nullptr && fCacheChunks != nullptr);
             uint32_t gotPin = 0, gotLru = 0, gotWrite = 0;
             for (uint32_t i = 0; baseOk && i < targetPin; ++i) {
                 uint8_t *chunk = static_cast<uint8_t *>(IOMallocZero(size_t(kCacheChunkPages) * kCachePageBytes));
@@ -1125,6 +1126,7 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
                      pinChunks, lruChunks, writeChunks, (unsigned long long)(max_mem >> 20));
             } else {
                 note("wake-cache: PinPool alloc failed (%u/%u); disabled", gotPin, targetPin);
+                if (fCacheChunks) { IOFree(fCacheChunks, size_t(kMaxCacheNumChunks) * sizeof(uint8_t *)); fCacheChunks = nullptr; }
                 if (fWarmQueue) { IOFree(fWarmQueue, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)); fWarmQueue = nullptr; }
                 if (fHotSet) { IOFree(fHotSet, size_t(kWakeHotCap) * sizeof(uint64_t)); fHotSet = nullptr; }
                 if (fCacheSlots) { IOFree(fCacheSlots, size_t(fCacheSlotsCap) * sizeof(CacheSlot)); fCacheSlots = nullptr; fCacheSlotsCap = 0u; }
@@ -1262,8 +1264,12 @@ void ErhaiUsbDiskProxy::free() {
     if (fQueue) IOFree(fQueue, kQueueCap * sizeof(QueuedIo));
     if (fWraps) IOFree(fWraps, kWrapCap * sizeof(WrapSlot));
     if (fWarmMd) { fWarmMd->complete(); fWarmMd->release(); fWarmMd = nullptr; }
-    for (uint32_t i = 0; i < fCacheChunksTotal; ++i) {
-        if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
+    if (fCacheChunks) {
+        for (uint32_t i = 0; i < fCacheChunksTotal; ++i) {
+            if (fCacheChunks[i]) { IOFree(fCacheChunks[i], size_t(kCacheChunkPages) * kCachePageBytes); fCacheChunks[i] = nullptr; }
+        }
+        IOFree(fCacheChunks, size_t(kMaxCacheNumChunks) * sizeof(uint8_t *));
+        fCacheChunks = nullptr;
     }
     fCacheChunksTotal = 0;
     if (fWarmQueue) { IOFree(fWarmQueue, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)); fWarmQueue = nullptr; }
