@@ -21,6 +21,7 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
             'usr/local/libexec/erhai-osk', 'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard',
             'usr/local/libexec/erhai-panel-rate', 'usr/local/libexec/erhai-cover', 'usr/local/libexec/erhai-thermald',
+            'usr/local/libexec/erhai-wake-warm',
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
             'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService',
             'System/Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/MacOS/ErhaiAOPAudioPlugin')
@@ -46,6 +47,7 @@ REQUIRED_RELEASE = (*BINARIES, *SCRIPTS, 'Applications/ErhaiCamera.app/Contents/
                     'System/Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/_CodeSignature/CodeResources',
                     'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
                     'Library/LaunchDaemons/org.erhai.thermald.plist',
+                    'Library/LaunchDaemons/org.erhai.wake-warm.plist',
                     'Library/LaunchDaemons/org.erhai.camera.extension.plist',
                     'Library/LaunchAgents/org.erhai.osk.plist', 'Library/LaunchAgents/org.erhai.touchkeyboard.plist',
                     'Library/LaunchAgents/org.erhai.panel-rate.plist',
@@ -119,7 +121,7 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'wake-warm', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
@@ -178,6 +180,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/thermald/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/wake-warm/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     stage_erhaistatus(work, root, signer)
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,

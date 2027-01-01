@@ -322,6 +322,19 @@ static void test_sets(void)
     CHECK(pagani_bm_receive(&b, reply, 20) == PbmIgnored && b.set_in_flight);
     CHECK(pagani_bm_receive(&b, reply, 24) == PbmSetDone && !b.set_in_flight && b.last_set.tag == 2);
     CHECK(f.set_op[f.sets - 1] == PBM_OP_USB_SET && f.set_value[f.sets - 1] == 900000 && f.usb[5] == 900000);
+    /* urgent front insertion jumps ahead of queued non-urgent writes and respects capacity */
+    CHECK(pagani_bm_set(&b, PBM_OP_BATTERY_SET, 10, 111, 1) == 0);
+    CHECK(pagani_bm_set(&b, PBM_OP_BATTERY_SET, 10, 222, 2) == 0);
+    CHECK(pagani_bm_set_front(&b, PBM_OP_USB_SET, PbmPropOplusOtgVbus, 1, 9) == 0);
+    CHECK(pagani_bm_next(&b, request) == 24 && pbat_le32(request + 8) == PBM_OP_USB_SET && pbat_le32(request + 16) == PbmPropOplusOtgVbus);
+    fw_answer(&f, request, reply);
+    CHECK(pagani_bm_receive(&b, reply, 24) == PbmSetDone && b.last_set.tag == 9);
+    CHECK(pagani_bm_next(&b, request) == 24 && pbat_le32(request + 20) == 111);
+    fw_answer(&f, request, reply);
+    CHECK(pagani_bm_receive(&b, reply, 24) == PbmSetDone && b.last_set.tag == 1);
+    CHECK(pagani_bm_next(&b, request) == 24 && pbat_le32(request + 20) == 222);
+    fw_answer(&f, request, reply);
+    CHECK(pagani_bm_receive(&b, reply, 24) == PbmSetDone && b.last_set.tag == 2);
 }
 
 static void test_messages(void)

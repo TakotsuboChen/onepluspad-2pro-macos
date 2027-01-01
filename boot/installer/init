@@ -7,6 +7,40 @@ export PATH=/bin:/usr/bin LC_ALL=C.UTF-8 HOME=/run
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# Realtek RTL9210/RTL9210B (0bda:9210) resets with EIO under Linux UAS during heavy mixed R/W; force BOT (5 Gbps).
+usb_quirks=/sys/module/usb_storage/parameters/quirks
+if [ -w "$usb_quirks" ]; then
+    cur_quirks=$(cat "$usb_quirks" 2>/dev/null || :)
+    case ",$cur_quirks," in
+        *,0bda:9210:u,*) ;;
+        *) printf '%s\n' "${cur_quirks:+$cur_quirks,}0bda:9210:u" >"$usb_quirks" 2>/dev/null || : ;;
+    esac
+fi
+# Load UAS so other USB-C NVMe enclosures (built with CONFIG_USB_UAS=m) bind instead of being skipped by usb-storage.
+[ ! -f /lib/modules/uas.ko ] || insmod /lib/modules/uas.ko 2>/dev/null || :
+# Cover early-enumerated devices if the boot cmdline lacked usb-storage.quirks, and keep USB-C storage awake.
+stabilize_usb_storage() {
+    for u in /sys/bus/usb/devices/*; do
+        [ -f "$u/idVendor" ] && [ -f "$u/idProduct" ] || continue
+        vid=$(cat "$u/idVendor" 2>/dev/null || :)
+        pid=$(cat "$u/idProduct" 2>/dev/null || :)
+        name="${u##*/}"
+        for intf in "$u/${name}:"*; do
+            [ -f "$intf/bInterfaceClass" ] || continue
+            [ "$(cat "$intf/bInterfaceClass" 2>/dev/null || :)" = "08" ] || continue
+            [ ! -w "$u/power/control" ] || echo on >"$u/power/control" 2>/dev/null || :
+            [ "${vid}:${pid}" = "0bda:9210" ] || continue
+            iname="${intf##*/}"
+            drv=$(readlink "$intf/driver" 2>/dev/null || :)
+            case "$drv" in
+                */usb-storage) continue ;;
+                */uas) echo "$iname" >"$intf/driver/unbind" 2>/dev/null || : ;;
+            esac
+            [ ! -w /sys/bus/usb/drivers/usb-storage/bind ] || echo "$iname" >/sys/bus/usb/drivers/usb-storage/bind 2>/dev/null || :
+        done
+    done
+}
+stabilize_usb_storage
 # The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
 mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
@@ -87,10 +121,21 @@ for n in '' $(seq 128); do ln -s "$disk$n" "$DISK$n"; done
 # Only an explicit write transaction (host apply, or the on-screen installer after the user confirms) lifts the
 # disk's read-only bit.
 blockdev --setro "$DISK"
-# The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
-if [ -f /opt/erhai/src/tools/installer/erhai-setup ]; then
-    python3 /opt/erhai/src/tools/installer/erhai-setup </dev/null >/run/erhai/setup.log 2>&1 &
-fi
+has_external_usb_disk() {
+    for b in /sys/block/sd*; do
+        [ -e "$b/device" ] || continue
+        case "$(readlink -f "$b/device" 2>/dev/null || :)" in
+            */usb*) ;;
+            *) continue ;;
+        esac
+        lbs=$(cat "$b/queue/logical_block_size" 2>/dev/null || :)
+        [ "$lbs" = "512" ] && return 0
+    done
+    return 1
+}
+is_device_role() {
+    ! has_external_usb_disk && grep -qs '\[device\]' /sys/class/typec/port0/data_role
+}
 mount -t configfs configfs /sys/kernel/config
 g=/sys/kernel/config/usb_gadget/erhai-installer
 mkdir -p "$g"
@@ -105,18 +150,42 @@ echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
 echo 100 >"$g/configs/c.1/MaxPower"
 mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
-# Bind once the Type-C stack has registered the host: UCSI sets the cable orientation, and with it the USB-SS switch,
-# before it registers the partner. Switching it under a bound gadget drops the SuperSpeed link, so the host would see
-# the installer twice and lose the serial port it opened first. Without a cable there is no partner and no host.
+# Wait for Type-C partner registration so UCSI finishes orientation switching and role detection.
+# Only bind the gadget UDC when acting as a USB device (host PC cable); never steal the sole
+# USB-C controller into gadget mode when an external USB-C NVMe drive is attached in host role.
 i=0
 until [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
     i=$((i+1)); sleep 1
 done
+if ! is_device_role; then
+    i=0
+    until has_external_usb_disk || [ "$i" -ge 12 ]; do
+        stabilize_usb_storage
+        i=$((i+1)); sleep 1
+    done
+    stabilize_usb_storage
+fi
 set -- /sys/class/udc/*
-echo "${1##*/}" >"$g/UDC"
+udc="${1##*/}"
+sync_udc() {
+    cur=$(cat "$g/UDC" 2>/dev/null || :)
+    if is_device_role; then
+        [ "$cur" = "$udc" ] || echo "$udc" >"$g/UDC" 2>/dev/null || :
+    else
+        [ -z "$cur" ] || echo "" >"$g/UDC" 2>/dev/null || :
+    fi
+}
+sync_udc
+# Start the on-screen installer AFTER the initial USB host wait so probe.connect() sees external NVMe.
+if [ -f /opt/erhai/src/tools/installer/erhai-setup ]; then
+    python3 /opt/erhai/src/tools/installer/erhai-setup </dev/null >/run/erhai/setup.log 2>&1 &
+fi
 # The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no
 # prompts, echo, newline translation or terminal signals) is set on every open, on the descriptor the server reads.
 while :; do
-    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sync_udc
+    if is_device_role && [ -c /dev/ttyGS0 ]; then
+        { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    fi
     sleep 1
 done

@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Sync upstream
+
+on:
+  # Triggered via external cron (workflow_dispatch) so GitHub Actions schedule drops do not delay syncs.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-ext'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_release: ${{ steps.sync.outputs.should_release }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream, mirror main/dev, rebase ext, and run host tests
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          ISSUE_TOKEN: ${{ github.token }}
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+          UPSTREAM_REPO: yzddmr6/onepluspad-2pro-macos
+          UPSTREAM_URL: https://github.com/yzddmr6/onepluspad-2pro-macos.git
+          TARGET_BRANCH: ext
+          ISSUE_TITLE: '上游同步待处理 (Upstream sync needs attention)'
+        run: |
+          set -euo pipefail
+          echo "should_release=false" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=" >> "$GITHUB_OUTPUT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          notify() {
+            local reason="$1"
+            local detail="$2"
+            local upstream_main="$3"
+            local body
+            body=$(cat <<EOF
+          自动同步上游 \`${UPSTREAM_REPO}\` 时暂停，未修改 \`${TARGET_BRANCH}\` 分支。
+
+          - **原因**：${reason}
+          - **上游 \`main\`**：\`${upstream_main}\`
+          - **运行记录**：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### 详情
+          \`\`\`
+          ${detail}
+          \`\`\`
+          EOF
+          )
+            local existing
+            existing=$(GH_TOKEN="${ISSUE_TOKEN:-$GH_TOKEN}" gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              GH_TOKEN="${ISSUE_TOKEN:-$GH_TOKEN}" gh issue comment -R "$GITHUB_REPOSITORY" "$existing" --body "$body"
+            else
+              GH_TOKEN="${ISSUE_TOKEN:-$GH_TOKEN}" gh issue create -R "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body"
+            fi
+          }
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream main dev
+          git fetch --no-tags origin main dev "$TARGET_BRANCH"
+
+          UPSTREAM_MAIN=$(git rev-parse upstream/main)
+          OLD_EXT=$(git rev-parse "origin/${TARGET_BRANCH}")
+
+          # 1. Strictly fast-forward main and dev mirrors (zero custom commits).
+          for br in main dev; do
+            up=$(git rev-parse "upstream/${br}")
+            cur=$(git rev-parse "origin/${br}")
+            if [ "$up" != "$cur" ]; then
+              if git merge-base --is-ancestor "$cur" "$up"; then
+                if ! out=$(git push origin "${up}:refs/heads/${br}" 2>&1); then
+                  notify "无法推送镜像分支 ${br}" "$out" "$UPSTREAM_MAIN"
+                  exit 0
+                fi
+              else
+                notify "镜像分支 ${br} 与上游分叉" "origin/${br}=${cur} upstream/${br}=${up}" "$UPSTREAM_MAIN"
+                exit 0
+              fi
+            fi
+          done
+
+          # 2. Check newest official upstream release (ignore drafts and prereleases).
+          UP_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases" --jq '[.[] | select((.draft|not) and (.prerelease|not)) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0].tag_name // empty')
+          echo "Latest official upstream release: ${UP_TAG:-none}"
+
+          # 3. Rebase ext onto upstream/main when behind.
+          git checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
+          if ! git merge-base --is-ancestor "$UPSTREAM_MAIN" "$OLD_EXT"; then
+            if ! out=$(git rebase "$UPSTREAM_MAIN" 2>&1); then
+              git rebase --abort || true
+              notify "rebase ${TARGET_BRANCH} 到 upstream/main 产生冲突" "$out" "$UPSTREAM_MAIN"
+              exit 0
+            fi
+          fi
+
+          # 4. Guard unique fork markers.
+          if [ ! -f docs/EXTERNAL_NVME.md ] \
+            || ! grep -q "docs/EXTERNAL_NVME.md" README.md \
+            || ! grep -q "docs/EXTERNAL_NVME.md" README.en.md \
+            || [ ! -f .github/workflows/sync-upstream.yml ] \
+            || [ ! -f .github/workflows/release-prebuilt.yml ]; then
+            notify "检测到本仓库独特说明或工作流缺失" "missing fork markers or workflows" "$UPSTREAM_MAIN"
+            exit 0
+          fi
+
+          # 5. Run full external-NVMe & OTA host test suite when branch moved or new upstream tag appeared.
+          NEW_EXT=$(git rev-parse HEAD)
+          NEED_RELEASE=false
+          if [ -n "$UP_TAG" ]; then
+            RELS_FILE=$(mktemp)
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELS_FILE"
+            HAS_RELEASE=$(python3 -c 'import json, sys; needle = sys.argv[2]; pages = json.load(open(sys.argv[1], encoding="utf-8")); print("true" if any(needle in ((r.get("body") or "") + "\n" + (r.get("name") or "")) for p in pages for r in p) else "false")' "$RELS_FILE" "\`${UP_TAG}\`")
+            rm -f "$RELS_FILE"
+            if [ "$HAS_RELEASE" != "true" ]; then
+              NEED_RELEASE=true
+            fi
+          fi
+          if [ "$NEW_EXT" = "$OLD_EXT" ] && [ "$NEED_RELEASE" != "true" ]; then
+            echo "Already up-to-date with upstream/main and ${UP_TAG:-none}."
+            exit 0
+          fi
+
+          OUT=$(mktemp -d)
+          trap 'rm -rf "$OUT"' EXIT
+          if ! out=$({
+            set -euo pipefail
+            python3 tests/image/test_external_disk.py
+            python3 tests/installer/test_external_ota.py
+            python3 tests/installer/test_tablet.py
+            python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+            c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -I"$OUT" \
+              drivers/soc/usb/host/tests/host_sleep.cpp -o "$OUT/t_sleep"
+            "$OUT/t_sleep"
+            c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu -I"$OUT" \
+              drivers/soc/usb/host/Sm8750UsbHost/tests/xhcihost_host.cpp -o "$OUT/t_xhci"
+            "$OUT/t_xhci"
+            c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Idrivers/soc/usb/host/ErhaiUsbDiskProxy \
+              drivers/soc/usb/host/ErhaiUsbDiskProxy/tests/proxy_core_host.cpp -o "$OUT/t_proxy"
+            "$OUT/t_proxy"
+            c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/root_publication.cpp -o "$OUT/t_root"
+            "$OUT/t_root"
+            cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -c drivers/soc/power/protocol/BatteryBattmgr.c -o "$OUT/battmgr.o"
+            c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Idrivers/soc/power -Idrivers/soc/power/protocol \
+              drivers/soc/power/tests/otg.cpp "$OUT/battmgr.o" -o "$OUT/t_otg"
+            "$OUT/t_otg"
+          } 2>&1); then
+            notify "rebase 成功但外置 NVMe / OTA 宿主单测失败" "$(echo "$out" | tail -n 80)" "$UPSTREAM_MAIN"
+            exit 0
+          fi
+
+          if [ "$NEW_EXT" != "$OLD_EXT" ]; then
+            if [ "$HAS_SYNC_TOKEN" != "true" ]; then
+              notify "试 rebase 与单测全部通过，但未配置 SYNC_TOKEN，未强推含工作流的分支" "rebased=${NEW_EXT}" "$UPSTREAM_MAIN"
+              exit 0
+            fi
+            if ! out=$(git push "--force-with-lease=${TARGET_BRANCH}:${OLD_EXT}" origin "HEAD:refs/heads/${TARGET_BRANCH}" 2>&1); then
+              notify "推送 ${TARGET_BRANCH} 失败" "$out" "$UPSTREAM_MAIN"
+              exit 0
+            fi
+          fi
+
+          if [ "$NEED_RELEASE" = "true" ] && [ -n "$UP_TAG" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_tag=${UP_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    uses: ./.github/workflows/release-prebuilt.yml
+    with:
+      upstream_tag: ${{ needs.sync.outputs.upstream_tag }}
+      mode: draft
+    secrets:
+      SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+      PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}
+
+  notify-draft:
+    needs: [sync, release]
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Notify maintainer about staged Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          ISSUE_TITLE: '上游新版本草稿待验收 (Upstream draft ready for review)'
+        run: |
+          set -euo pipefail
+          BODY=$(cat <<EOF
+          检测到上游新正式版 \`${UP_TAG}\`，已自动完成 rebase 与宿主单测，并生成 **Draft 候选 Release**（**未直接发布为 Latest**）。
+
+          - **下一步**：请下载 Draft 资产完成真机验证与浸泡测试（冷启动 / 热插拔 / 多轮休眠唤醒 / 回滚检查），确认稳定后再手动运行 **\`Promote release to stable\`** 工作流转正。
+          - **运行记录**：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )
+          EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment -R "$GITHUB_REPOSITORY" "$EXISTING" --body "$BODY"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
+          fi

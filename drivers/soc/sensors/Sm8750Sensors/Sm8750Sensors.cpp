@@ -104,6 +104,9 @@ namespace {
 
 // ------------------------------------------------------------------------------------------------------------ arguments, time
 uint32_t gRotateAgent;   // sm8750-rotate: sm8750-rotated exits at 0
+bool gVbusSleep;         // erhai-usb-vbus-sleep: defer ALS wake start until cold USB NVMe rebinds
+constexpr uint64_t kAlsVbusWakeHoldMs = 2500;
+uint64_t gAlsWakeHoldUntil;
 
 uint64_t nowMs()
 {
@@ -666,12 +669,15 @@ void displayChanged(void *, int)
 
 const char *gLightWhy = "?", *gAccelWhy = "?";
 
-SsConditions readConditions()
+SsConditions readConditions(uint64_t t)
 {
   SsConditions c;
   c.display = gDisplay.state();   // unknown (not yet published) counts as on
   c.lid = -1;   // nothing reports it; display power gates the light stream
-  if (gAlsService && gAlsService->isOpen()) {
+  if (gAlsWakeHoldUntil && t < gAlsWakeHoldUntil) {
+    c.light_consumer = 0;
+    gLightWhy = "vbus-wake hold";
+  } else if (gAlsService && gAlsService->isOpen()) {
     c.light_consumer = 1;
     gLightWhy = "IOHIDEventService client";
   } else {
@@ -791,8 +797,8 @@ IOHIDEvent *Sm8750AlsService::makeEvent() const
   sensors_colour_xyz(kelvin, lux, xyz);
   IOHIDEvent *ev = IOHIDEvent::ambientLightSensorEvent(now, lux_, kIOHIDEventColorSpaceXYZ, xyz[0], xyz[1], xyz[2]);
   if (ev) {
-    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorColorTemperature, kelvin);
-    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorIlluminance, lux);
+    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorColorTemperature, kelvin, 0);
+    ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorIlluminance, lux, 0);
   }
   return ev;
 }
@@ -887,8 +893,9 @@ bool Sm8750Sensors::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   gRotateAgent = bootArg("sm8750-rotate");
-  note("start: sm8750-rotate=%u; a client of ErhaiAdsp's DSP (Sm8750AdspContract.h): it never starts, stops or restarts the DSP",
-       gRotateAgent);
+  gVbusSleep = bootArg("erhai-usb-vbus-sleep") != 0;
+  note("start: sm8750-rotate=%u vbus-sleep=%u; a client of ErhaiAdsp's DSP (Sm8750AdspContract.h): it never starts, stops or restarts the DSP",
+       gRotateAgent, gVbusSleep ? 1u : 0u);
   gSelf = this;
   registerService();   // consumers (sm8750-rotated) find the service by matching
   gGuardLock = IOLockAlloc();
@@ -1120,14 +1127,21 @@ uint32_t Sm8750Sensors::runStreams(uint64_t t, int state)
     }
   }
   ss_from_list(gEngine, gClient);
-  const SsConditions c = readConditions();
-  ss_conditions(gEngine, &c);
   if (asleep != engineAsleep) {
     engineAsleep = asleep;
     sleepSince = t;
+    if (!asleep && gVbusSleep) {
+      gAlsWakeHoldUntil = t + kAlsVbusWakeHoldMs;
+      note("light: held %llu ms after wake (vbus-sleep)", (unsigned long long)kAlsVbusWakeHoldMs);
+    } else if (asleep) {
+      gAlsWakeHoldUntil = 0;
+    }
     ss_sleep(gEngine, int(asleep));
     note("streams: %s", asleep ? "system sleep: disabling them" : "awake");
   }
+  if (gAlsWakeHoldUntil && t >= gAlsWakeHoldUntil) gAlsWakeHoldUntil = 0;
+  const SsConditions c = readConditions(t);
+  ss_conditions(gEngine, &c);
   ss_tick(gEngine);
   syncAlsService();
   if (asleep && __atomic_load_n(&gAckDue, __ATOMIC_ACQUIRE)) {
@@ -1140,6 +1154,10 @@ uint32_t Sm8750Sensors::runStreams(uint64_t t, int state)
     acknowledgeSetPowerState();
   }
   uint32_t wait = sc_settled(gClient) ? 1000 : 250;
+  if (!asleep && gAlsWakeHoldUntil > t) {
+    const uint64_t rem = gAlsWakeHoldUntil - t;
+    if (rem < wait) wait = rem < 10 ? 10 : uint32_t(rem);
+  }
   const uint64_t due = ss_deadline(gEngine);
   if (due && due <= t) wait = 10;
   else if (due && due - t < wait) wait = due - t < 10 ? 10 : uint32_t(due - t);

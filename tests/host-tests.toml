@@ -1017,6 +1017,16 @@ paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbcWake.h", "drivers/soc/p
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/tests/host_session.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "usb-host-sleep"
+paths = ["drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/UsbSleep.h", "drivers/soc/usb/Sm8750Dwc3/Sm8750UsbHw.h", "drivers/soc/usb/host/board-header.py", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -I"$OUT" drivers/soc/usb/host/tests/host_sleep.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "usb-host-lpm-ucsi"
 paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/ErhaiPower.cpp", "drivers/soc/power/Sm8750Power/ChargeContract.h"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/tests/lpm_ucsi.cpp -o $OUT/t && $OUT/t"
@@ -1104,6 +1114,11 @@ paths = ["tests/image/test_macos_release.py", "image/macos_release.py", "pins/ke
 run = "python3 tests/image/test_macos_release.py"
 
 [[test]]
+name = "external-disk"
+paths = ["tests/image/test_external_disk.py", "image/system_disk.py"]
+run = "python3 tests/image/test_external_disk.py"
+
+[[test]]
 name = "system-update"
 paths = ["tests/image/test_system_update.py", "image/system_disk.py", "image/apfs-tools/scripts/apfs-add-volumes.py"]
 run = "python3 tests/image/test_system_update.py"
@@ -1163,6 +1178,11 @@ run = "python3 tests/tools/test_pr_check.py"
 name = "xnu-tree"
 paths = ["tests/tools/test_xnu_tree.py", "tools/xnu-tree"]
 run = "python3 tests/tools/test_xnu_tree.py"
+
+[[test]]
+name = "fast-scsi-poll"
+paths = ["tools/build-support/fast-scsi-poll.py", "tests/build/test_fast_scsi_poll.py"]
+run = "python3 -m unittest tests/build/test_fast_scsi_poll.py"
 
 [[test]]
 name = "desktop-collection-pins"
@@ -2053,3 +2073,8 @@ done
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "erhai-usb-disk-proxy"
+paths = ["drivers/soc/usb/host/ErhaiUsbDiskProxy/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/ErhaiUsbDiskProxy drivers/soc/usb/host/ErhaiUsbDiskProxy/tests/proxy_core_host.cpp -o $OUT/t && $OUT/t"

@@ -25,13 +25,13 @@
 #define C_AMBER 0xF5B971
 #define C_PRESSED 0xC9CED8
 
-#define REPO_URL "github.com/yzddmr6/onepluspad-2pro-macos"
+#define REPO_URL "github.com/TakotsuboChen/onepluspad-2pro-macos-ext"
 #define LINUX_URL "github.com/yzddmr6/onepluspad-2pro-mainline"
 
 /* ---- text ---- */
 
 enum {
-    S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
+    S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_EXT_USB, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
@@ -44,17 +44,19 @@ enum {
     S_STARTING, S_INSTALLING, S_MOVING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_CHANGE_SOURCE, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_CHARGER, S_DONE, S_MOVED, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR,
+    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_INCLUDE_PRE, S_PRERELEASE_NOTE,
+    S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR,
     S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_POWERING_OFF, S_HOST_BUSY_TITLE,
     S_HOST_BUSY_NOTE, S_FILLING, S_PRESS_POWER, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
     [S_HEADER] = { "一加平板 2 Pro · macOS 安装", "OnePlus Pad 2 Pro · macOS Installer" },
-    [S_FOOTER] = { "© yzddmr6 · " REPO_URL, "© yzddmr6 · " REPO_URL },
+    [S_FOOTER] = { "© yzddmr6 & TakotsuboChen · " REPO_URL, "© yzddmr6 & TakotsuboChen · " REPO_URL },
     [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
     [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
     [S_START] = { "开始", "Start" },
+    [S_EXT_USB] = { "外置 USB 安装", "External USB" },
     [S_OTHER_LANG] = { "English", "中文" },
     [S_THIS_TABLET] = { "这台平板", "This tablet" },
     [S_MODEL] = { "型号", "Model" },
@@ -156,6 +158,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
     [S_REBOOTING] = { "正在重启…", "Restarting…" },
     [S_CHECK_UPDATE] = { "检查新版本", "Check for update" },
+    [S_INCLUDE_PRE] = { "包含预发布版", "Include prereleases" },
+    [S_PRERELEASE_NOTE] = { "这是预发布测试版，仅供测试与问题反馈。", "This is a prerelease build for testing and feedback." },
     [S_CHECKING] = { "正在检查新版本…", "Checking for a new version…" },
     [S_UP_TO_DATE] = { "当前已是最新版本 (%s)", "Already on the latest version (%s)" },
     [S_CHECK_ERR] = { "无法检查更新：%s", "Could not check for updates: %s" },
@@ -193,6 +197,7 @@ static const struct name DATA_NAMES[] = {
     { "android_data", "Android 的应用和数据", "Android apps and data" },
     { "android_system", "Android 系统", "The Android system" },
     { "macos_data", "macOS 的全部数据", "All macOS data" },
+    { "external_disk", "外置 USB 硬盘上的全部数据", "All data on the external USB drive" },
     { "linux_data", "Ubuntu 的全部数据", "All Ubuntu data" },
     { "all", "这台平板上的全部数据", "Everything on this tablet" },
     { NULL, NULL, NULL },
@@ -205,14 +210,16 @@ static const struct name STEP_NAMES[] = {
 };
 static const struct name MODE_NAMES[] = {
     { "update", "更新到 %s", "Update to %s" }, { "reinstall-macos", "重装 macOS", "Reinstall macOS" },
-    { "resize", "给 macOS 更多空间", "More space for macOS" }, { "install", "全新安装", "Clean install" },
-    { "restore-android", "恢复 Android", "Restore Android" },
+    { "resize", "给 macOS 更多空间", "More space for macOS" },
+    { "install-external", "安装到外置 USB 硬盘", "Install to external USB drive" },
+    { "install", "全新安装", "Clean install" }, { "restore-android", "恢复 Android", "Restore Android" },
     { NULL, NULL, NULL },
 };
 static const struct name MODE_NOTES[] = {
     { "update", "数据全部保留，只换启动文件和内核", "Keeps all data; replaces the boot files and kernel" },
     { "reinstall-macos", "清空 macOS，Android 和 Ubuntu 不动", "Erases macOS; Android and Ubuntu stay" },
     { "resize", "macOS 的数据保留，空间从 Ubuntu 或 Android 划出", "Keeps macOS and its data; the space comes from Ubuntu or Android" },
+    { "install-external", "macOS 装到外置 USB-C NVMe；已有引导分区时保留内置 Android 数据", "Installs macOS on external USB-C NVMe; keeps Android when ESP exists" },
     { "install", "重新选择布局，清空全部数据，包括 Android 和 Ubuntu", "Choose a layout again; erases everything, Android and Ubuntu too" },
     { "restore-android", "移除 macOS，回到原厂 Android 布局", "Removes macOS and returns to the stock Android layout" },
     { NULL, NULL, NULL },
@@ -500,6 +507,16 @@ static void on_default_system(lv_event_t *e)
     send_action("default_system", "value", lv_event_get_user_data(e), NULL, NULL);
 }
 
+static void on_prerelease(lv_event_t *e)
+{
+    (void)e;
+    int next = !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cur, "include_prerelease"));
+    cJSON *m = cJSON_CreateObject();
+    cJSON_AddStringToObject(m, "action", "include_prerelease");
+    cJSON_AddBoolToObject(m, "value", next);
+    ui_send(m);
+}
+
 static void build_welcome(const cJSON *m)
 {
     char a[256], b[256];
@@ -521,11 +538,25 @@ static void build_welcome(const cJSON *m)
         snprintf(a, sizeof a, T(S_PROJECT_VERSION), version);
         text(left, a, F44, C_MUTED, 0);
         box(left, 0, 0, 1, 100, -1, -1, 0, 0);
-        lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 40);
-        const cJSON *first = cJSON_GetArrayItem(modes, 0);
-        button(row, 520, 150, T(S_START), 1, on_mode, (void *)(cJSON_IsString(first) ? first->valuestring : "install"));
-        button(row, 360, 150, T(S_OTHER_LANG), 0, on_lang, NULL);
-        button(row, 360, 150, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        int has_ext = 0;
+        const cJSON *mi;
+        cJSON_ArrayForEach(mi, modes)
+            if (cJSON_IsString(mi) && !strcmp(mi->valuestring, "install-external"))
+                has_ext = 1;
+        if (has_ext) {
+            lv_obj_t *row1 = stack(left, LV_FLEX_FLOW_ROW, 40);
+            button(row1, 620, 150, T(S_EXT_USB), 1, on_mode, "install-external");
+            button(row1, 520, 150, T(S_START), 0, on_mode, "install");
+            lv_obj_t *row2 = stack(left, LV_FLEX_FLOW_ROW, 40);
+            button(row2, 360, 140, T(S_OTHER_LANG), 0, on_lang, NULL);
+            button(row2, 360, 140, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        } else {
+            lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 40);
+            const cJSON *first = cJSON_GetArrayItem(modes, 0);
+            button(row, 520, 150, T(S_START), 1, on_mode, (void *)(cJSON_IsString(first) ? first->valuestring : "install"));
+            button(row, 360, 150, T(S_OTHER_LANG), 0, on_lang, NULL);
+            button(row, 360, 150, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        }
     } else {
         text(left, T(S_MAINTAIN), F128, C_FG, 1560);
         layout_text(jstr(installed, "layout"), b, sizeof b);
@@ -560,6 +591,19 @@ static void build_welcome(const cJSON *m)
         if (finished)   /* an installation that stopped is carried on first */
             button(row, 480, 130, T(S_CHECK_UPDATE), 0, on_action, "check_update");
         button(row, 360, 130, T(saved ? S_RESTART_NOW : S_REBOOT_MENU), 0, on_reboot, NULL);
+        if (finished) {
+            int pre = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "include_prerelease"));
+            lv_obj_t *pre_btn = button(left, 560, 110, T(S_INCLUDE_PRE), 0, on_prerelease, NULL);
+            if (pre) {
+                lv_obj_set_style_bg_color(pre_btn, lv_color_hex(0x1B283D), 0);
+                lv_obj_set_style_border_color(pre_btn, lv_color_hex(0x9CBEFF), 0);
+                lv_obj_t *label = lv_obj_get_child(pre_btn, 0);
+                lv_obj_align(label, LV_ALIGN_CENTER, (44 + 16) / 2, 0);
+                lv_obj_t *mark = box(pre_btn, 0, 0, 44, 44, 0x9CBEFF, -1, 0, 22);
+                lv_obj_align_to(mark, label, LV_ALIGN_OUT_LEFT_MID, -16, 0);
+                check(mark, 44);
+            }
+        }
         const cJSON *uc = cJSON_GetObjectItemCaseSensitive(m, "update_check");
         const char *st = jstr(uc, "state");
         if (st && !strcmp(st, "checking")) {
@@ -1387,6 +1431,8 @@ static void build_confirm(const cJSON *m)
     if (mode_is(m, "update-installer")) {
         snprintf(a, sizeof a, T(S_CONFIRM_INSTALLER), jstr(m, "target_version") ? jstr(m, "target_version") : "");
         text(card, a, F96, C_FG, 0);
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "target_prerelease")))
+            text(card, T(S_PRERELEASE_NOTE), F44, C_AMBER, 1708);
     } else {
         text(card, T(mode_is(m, "restore-android") ? S_CONFIRM_RESTORE : mode_is(m, "resize") ? S_CONFIRM_SIZES : S_CONFIRM_TITLE), F96, C_FG, 0);
     }

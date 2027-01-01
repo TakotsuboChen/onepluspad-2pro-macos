@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Promote release to stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Draft or Pre-release tag to promote (e.g. v26.12.1)
+        required: true
+        type: string
+      confirm_soak:
+        description: Confirm soak testing passed (cold boot, hotplug, sleep/wake cycles, rollback check)
+        required: true
+        type: boolean
+
+permissions:
+  contents: write
+  attestations: read
+
+concurrency:
+  group: promote-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-ext'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      state: ${{ steps.check.outputs.state }}
+    steps:
+      - name: Verify candidate release integrity
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          CONFIRM: ${{ inputs.confirm_soak }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          if os.environ['CONFIRM'].lower() != 'true':
+              raise SystemExit('confirm_soak must be checked before promoting to Latest.')
+
+          tag = os.environ['TAG'].strip()
+          if not re.fullmatch(r'v[1-9]\d*\.(0|[1-9]\d*)\.(0|[1-9]\d*)', tag):
+              raise SystemExit(f'Invalid CalVer/SemVer tag (no leading zeros): {tag!r}')
+
+          raw = subprocess.check_output(
+              ['gh', 'release', 'view', tag, '--json', 'tagName,name,isDraft,isPrerelease,targetCommitish,assets,body'],
+              text=True,
+          )
+          rel = json.loads(raw)
+          if not rel['isDraft'] and not rel['isPrerelease']:
+              raise SystemExit(f'{tag} is already a published stable release; refusing to mutate.')
+
+          expected = {
+              'erhai-prebuilt-boot.tar.zst',
+              'erhai-prebuilt-host-tools.tar.zst',
+              'erhai-prebuilt-kernel.tar.zst',
+              'erhai-prebuilt-userland.tar.zst',
+              'installer.img',
+              'prebuilt-manifest.json',
+              'PREBUILT-SHA256SUMS',
+          }
+          assets = {a['name']: a for a in rel['assets']}
+          missing = sorted(expected - set(assets))
+          if missing:
+              raise SystemExit(f'Missing required release assets: {missing}')
+
+          sums_text = subprocess.check_output(
+              ['gh', 'release', 'download', tag, '-p', 'PREBUILT-SHA256SUMS', '-O', '-'],
+              text=True,
+          )
+          sums = {}
+          for line in sums_text.splitlines():
+              m = re.fullmatch(r'([0-9a-f]{64})  (.+)', line.strip())
+              if m:
+                  sums[m.group(2)] = m.group(1)
+          for name, expected_sha in sums.items():
+              digest = assets.get(name, {}).get('digest', '')
+              if digest != f'sha256:{expected_sha}':
+                  raise SystemExit(f'Digest mismatch for {name}: api={digest!r} sums=sha256:{expected_sha}')
+
+          state = 'draft' if rel['isDraft'] else 'prerelease'
+          summary = os.environ['GITHUB_STEP_SUMMARY']
+          with open(summary, 'a') as f:
+              f.write(f'### Promotion check PASSED for `{tag}`\n')
+              f.write(f'- **Title**: {rel["name"]}\n')
+              f.write(f'- **Current state**: `{state}`\n')
+              f.write(f'- **Target commit**: `{rel["targetCommitish"]}`\n')
+              f.write(f'- **Assets verified**: {len(expected)}/7 API digests match `PREBUILT-SHA256SUMS`\n')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'tag={tag}\nstate={state}\n')
+          PY
+
+  promote:
+    needs: verify
+    environment: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lock (if draft) and promote release to Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          STATE: ${{ needs.verify.outputs.state }}
+        run: |
+          set -euo pipefail
+          if [ "$STATE" = "draft" ]; then
+            gh release edit "$TAG" --draft=false --prerelease
+            echo "Locked Draft $TAG as immutable pre-release."
+          fi
+          VERIFIED=0
+          for attempt in 1 2 3; do
+            if gh release verify "$TAG"; then
+              VERIFIED=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$VERIFIED" != "1" ]; then
+            echo "Release attestation verification failed for $TAG; refusing to promote."
+            exit 1
+          fi
+          gh release edit "$TAG" --prerelease=false --latest
+          echo "Promoted $TAG to Latest stable release (zero asset clobber)."

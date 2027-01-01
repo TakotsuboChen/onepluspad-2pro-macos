@@ -1815,13 +1815,13 @@ class Protocol(unittest.TestCase):
     SCREENS = {
         'welcome': {'device': dict, 'version': (str, type(None)), 'macos': (str, type(None)),
                     'installed': (dict, type(None)), 'modes': list, 'change': (dict, type(None)),
-                    'update_check': (dict, type(None))},
+                    'update_check': (dict, type(None)), 'include_prerelease': bool},
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
         'account': {'error': (str, type(None))},
         'wifi': {'networks': list, 'connecting': (str, type(None)), 'error': (str, type(None)),
                  'download_mib': int, 'can_back': bool},
         'confirm': {'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
-                    'change': (dict, type(None)), 'relays': list, 'target_version': (str, type(None))},
+                    'change': (dict, type(None)), 'relays': list, 'target_version': (str, type(None)), 'target_prerelease': bool},
         'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list,
                      'battery': (int, type(None)), 'charging': bool},
         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'note': (str, type(None))},
@@ -2299,7 +2299,7 @@ class Protocol(unittest.TestCase):
 
         # 1) connect() failure must still remove the owned /run/erhai-installer-* work directory.
         bad_fb = RecordingFastboot(shell, CFG['disk'])
-        bad_fb.variable = lambda name: 'b' if name == 'current-slot' else fb.variable(name)
+        bad_fb.variable = lambda name: 'c' if name == 'current-slot' else fb.variable(name)
         failed_connect = tablet.TabletInstaller('update', **{**common, 'fastboot': bad_fb})
         with self.assertRaises(ValueError):
             failed_connect.run()
@@ -2671,11 +2671,11 @@ class SelfUpdate(InstalledTablet):
         self.assertNotEqual(*(tablet.env_directory('0.17.0', f'a erhai.initrd_sha256={digit * 64} b') for digit in '12'))
 
     def test_the_newest_published_release_with_the_image_and_its_digest_is_the_latest(self):
-        def release(tag, name='installer.img', digest='sha256:' + 'a' * 64, draft=False):
-            return dict(tag_name=tag, draft=draft, prerelease=True,
+        def release(tag, name='installer.img', digest='sha256:' + 'a' * 64, draft=False, prerelease=False):
+            return dict(tag_name=tag, draft=draft, prerelease=prerelease,
                         assets=[dict(name=name, browser_download_url=f'https://x/{tag}/{name}', digest=digest)])
-        releases = [release('v0.18.0', draft=True), release('v0.17.12', digest=None), release('v0.17.11', 'other.img'),
-                    release('v0.17.9'), release('v0.17.10'), release('nightly')]
+        releases = [release('v0.18.0', draft=True), release('v0.17.13', prerelease=True), release('v0.17.12', digest=None),
+                    release('v0.17.11', 'other.img'), release('v0.17.9'), release('v0.17.10'), release('nightly')]
         for entries, want in ((releases, '0.17.10'), ([], None)):
             with mock.patch.object(tablet.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(entries).encode())):
                 got = tablet.latest_release()

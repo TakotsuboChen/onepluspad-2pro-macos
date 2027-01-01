@@ -894,6 +894,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/libexec/erhai-thermald', util['BINARIES'])
         self.assertIn('usr/local/libexec/erhai-thermald', util['REQUIRED'])
         self.assertIn('Library/LaunchDaemons/org.erhai.thermald.plist', util['REQUIRED'])
+        self.assertIn('usr/local/libexec/erhai-wake-warm', util['BINARIES'])
+        self.assertIn('usr/local/libexec/erhai-wake-warm', util['REQUIRED'])
+        self.assertIn('Library/LaunchDaemons/org.erhai.wake-warm.plist', util['REQUIRED'])
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['BINARIES'])
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
@@ -916,6 +919,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/osk/TouchKeyboard.m',
             'userland/thermald/erhai-thermald.m',
             'userland/thermald/build.py',
+            'userland/wake-warm/erhai-wake-warm.c',
+            'userland/wake-warm/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',

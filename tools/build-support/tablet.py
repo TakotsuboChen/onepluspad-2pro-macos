@@ -105,7 +105,7 @@ class Progress:
         return self.callback(self.step, min(self.done, self.total), self.total)
 
 
-def zero(path, start, length):
+def zero(path, start, length, progress=None):
     """Make [START, START + LENGTH) of the block device read as zeros: unmapped where the kernel can guarantee the zeros
     (write-zeroes with unmap), written with zeros otherwise (UFS: no WRITE SAME, so the kernel writes zero pages)."""
     fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
@@ -116,7 +116,14 @@ def zero(path, start, length):
             return 'unmap'
         if ctypes.get_errno() not in (errno.EOPNOTSUPP, errno.EINVAL):
             raise OSError(ctypes.get_errno(), f'{path}: fallocate')
-        fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', start, length))
+        if progress:
+            step = 256 * MIB
+            for offset in range(start, start + length, step):
+                count = min(step, start + length - offset)
+                fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', offset, count))
+                progress('download', offset + count - start, length)
+        else:
+            fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', start, length))
         return 'write'
     finally:
         os.close(fd)
@@ -499,7 +506,11 @@ def base_collection(kernelcache, output):
                    check=True, stdout=subprocess.DEVNULL)
 
 
-def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination, product):
+EXTERNAL_BOOT_ARGS = ('erhai-usb-vbus-sleep=1', 'erhai-usb-sleep-wd=45')
+
+
+def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination, product,
+               extra_boot_args=()):
     """BOOT.BIN and the boot_a image of the ESP route (tools/build pack_boot --esp, the parts from the prebuilt archives)."""
     names = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
     abl = output / 'boot-inputs/erhai-abl.dtb'
@@ -512,7 +523,7 @@ def boot_files(build, output, anchor, inventory, seed, trust, project, layout, d
                     '--shim', output / 'boot-inputs' / names['ESP_SHIM'], '--board-dtb', output / 'boot-inputs' / names['BOARD_DTB'],
                     '--root-image', anchor, '--trust-inventory', inventory, '--root-volume-uuid', system['uuid'],
                     '--data-seed', seed, '--trust-cache', trust, '--project-image', project,
-                    '--boot-args', build['boot_arguments'](output, True, reset_after=0),
+                    '--boot-args', build['boot_arguments'](output, True, reset_after=0, boot_args=extra_boot_args),
                     '--product', product,
                     '--output', destination / 'boot.img', '--esp-bundle', destination / 'BOOT.BIN'],
                    check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'), stdout=subprocess.DEVNULL)
@@ -596,7 +607,7 @@ def scratch_filesystem(partition, offset, size, directory, key):
 
 
 def make_system(disk, size, grown, logical, layout, recipe, downloads, progress, out, stats, *, product, model=None,
-                prebuilt_source=None, sums=SUMS, apple_mirror=None, module=MODULE, programs=PROGRAMS):
+                prebuilt_source=None, sums=SUMS, apple_mirror=None, module=MODULE, programs=PROGRAMS, external=False):
     """Download into DOWNLOADS (the scratch filesystem) and make the system disk of SIZE bytes on the block device DISK (GROWN:
     build_volumes.system's), then the files that go with it on the ESP and in boot_a for a tablet whose system disk has LOGICAL
     bytes. Returns (the disk's layout, the ESP files' directory, the boot_a parts, VERSION's record, the Progress)."""
@@ -673,7 +684,9 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     # The kernel collection and BOOT.BIN.
     base_collection(images['KernelCache'], output)
     collection(output)
-    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product)
+    boot_kwargs = {'extra_boot_args': EXTERNAL_BOOT_ARGS} if external else {}
+    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product,
+                               **boot_kwargs)
     steps.add(stage)
     roots = json.loads((work / 'root-inventory.json').read_text())['records']
     record = macos_release.version_record(version, roots, logical, project.read_bytes(), product)
@@ -754,6 +767,93 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
     return dict(esp=esp, files=files, version=record, stats=stats)
 
 
+def _write_raw_gpt_size(device, target_bytes, logical):
+    """Relocate backup GPT from LOGICAL end to TARGET_BYTES end on a non-MiB-aligned 512 B disk."""
+    import zlib
+    sector = 512
+    target_sectors = target_bytes // sector
+    if target_sectors <= logical // sector:
+        return
+    fd = os.open(device, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        mbr = bytearray(os.pread(fd, sector, 0))
+        if len(mbr) == sector and mbr[510:512] == b'\x55\xaa' and mbr[450] == 0xEE:
+            struct.pack_into('<I', mbr, 458, min(target_sectors - 1, 0xFFFFFFFF))
+            os.pwrite(fd, mbr, 0)
+        hdr = bytearray(os.pread(fd, sector, sector))
+        if len(hdr) < 92 or hdr[:8] != b'EFI PART':
+            return
+        hsize = struct.unpack_from('<I', hdr, 12)[0]
+        entry_lba = struct.unpack_from('<Q', hdr, 72)[0]
+        num_entries, entry_size = struct.unpack_from('<II', hdr, 80)
+        entries = os.pread(fd, num_entries * entry_size, entry_lba * sector)
+        first_usable = struct.unpack_from('<Q', hdr, 40)[0]
+        table_sectors = (len(entries) + sector - 1) // sector
+        backup_entry_lba = target_sectors - 1 - table_sectors
+        backup_hdr_lba = target_sectors - 1
+        last_usable = backup_entry_lba - 1
+        entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+        struct.pack_into('<QQQ', hdr, 32, backup_hdr_lba, first_usable, last_usable)
+        struct.pack_into('<I', hdr, 88, entries_crc)
+        struct.pack_into('<I', hdr, 16, 0)
+        struct.pack_into('<I', hdr, 16, zlib.crc32(hdr[:hsize]) & 0xFFFFFFFF)
+        backup = bytearray(hdr)
+        struct.pack_into('<QQQQ', backup, 24, backup_hdr_lba, 1, first_usable, last_usable)
+        struct.pack_into('<Q', backup, 72, backup_entry_lba)
+        struct.pack_into('<I', backup, 16, 0)
+        struct.pack_into('<I', backup, 16, zlib.crc32(backup[:hsize]) & 0xFFFFFFFF)
+        os.pwrite(fd, hdr, sector)
+        os.pwrite(fd, entries, backup_entry_lba * sector)
+        os.pwrite(fd, backup, backup_hdr_lba * sector)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def assemble_external(device, layout, recipe, downloads, progress=None, *, out=None, module=MODULE,
+                      programs=PROGRAMS, expected_disk_guid=None, **sources):
+    """Assemble the raw 512 B dual-APFS system disk directly onto an external USB-C NVMe whole disk."""
+    began = time.monotonic()
+    out, downloads = _out(out), Path(downloads)
+    info = system_disk.verify_external_target(device, expected_disk_guid=expected_disk_guid, allow_non_gpt=True)
+    target_bytes = info['bytes']
+    logical = (target_bytes // MIB) * MIB
+    workspace = min(WORKSPACE, logical - SCRATCH) // PAGE * PAGE
+    if workspace < system_disk.MIN_DISK_BYTES:
+        raise ValueError(f'External USB disk ({target_bytes // GIB} GiB) needs at least '
+                         f'{(system_disk.MIN_DISK_BYTES + SCRATCH) // GIB} GiB for on-tablet assembly')
+    _, main = system_disk.geometry(logical)
+    grown = (workspace - main[0]) // CHUNK * CHUNK
+    tail = logical - workspace
+    stats = dict(external=True, target_bytes=target_bytes, logical=logical, workspace=workspace, grown=grown)
+    subprocess.run(['blockdev', '--setrw', device], check=True)
+    stats['zeroed'] = zero(device, 0, workspace, progress)
+    disk = loop(device, 0, logical)
+    try:
+        with scratch_filesystem(device, workspace, tail, downloads,
+                                dict(macos=macos_build(), external=True)) as state:
+            stats['scratch'] = state
+            _, esp, files, record, steps = make_system(disk, logical, grown, logical, layout, recipe, downloads,
+                                                       progress, out, stats, module=module, programs=programs,
+                                                       external=True, **sources)
+        stage = steps.total // STAGES
+        steps.add(stage)
+        mkapfs = Path(programs) / 'mkapfs'
+        written = system_disk.finish(disk, mkapfs)
+        final = system_disk.volumes(disk, mkapfs)
+        (esp / SCAN / 'disk.json').write_text(json.dumps(final, indent=2) + '\n')
+        stats['finish_pages'] = len(written)
+        with tempfile.TemporaryDirectory() as folder:
+            build_volumes.check(apfs_vm.Local(folder, module, programs), disk, final, Path(folder))
+        steps.add(stage)
+    finally:
+        detach(disk)
+    _write_raw_gpt_size(device, target_bytes, logical)
+    steps.add(stage)
+    stats['total_s'] = round(time.monotonic() - began)
+    return dict(esp=esp, files=files, version=record, stats=stats)
+
+
 def assemble_beside(device, place, layout, recipe, downloads, progress=None, *, out=None, module=MODULE, programs=PROGRAMS,
                     **sources):
     """assemble() beside the system installed on the partition: PLACE names where in blocks free in its container, 'disk' and
@@ -804,7 +904,7 @@ def update_held(downloads, sums=SUMS):
 
 
 def update(esp, layout, downloads, progress=None, *, product, out=None, model=None, prebuilt_source=None, sums=SUMS,
-           apple_mirror=None, module=MODULE, programs=PROGRAMS):
+           apple_mirror=None, module=MODULE, programs=PROGRAMS, external=False):
     """An update that keeps macOS: only the kernel collection member and the prebuilt archives are downloaded, into DOWNLOADS
     (memory); the trust cache is the installed system's scan (ESP's EFI/DARWIN/scan, with the installation's recipe) with the
     new project image's. The system disk is neither mounted nor read. ESP: the mounted ESP, read only. Returns {'files':
@@ -845,7 +945,9 @@ def update(esp, layout, downloads, progress=None, *, product, out=None, model=No
         base_collection(archive, output)
         archive.unlink()
         collection(output)
-        payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product)
+        boot_kwargs = {'extra_boot_args': EXTERNAL_BOOT_ARGS} if external else {}
+        payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product,
+                                   **boot_kwargs)
         roots = json.loads((work / 'root-inventory.json').read_text())['records']
         record = macos_release.version_record(version, roots, installed['disk_bytes'], project.read_bytes(), product)
         files = boot_a(output, boot, out)

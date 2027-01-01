@@ -7,7 +7,7 @@ set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 PACKAGE=/private/var/db/erhai-update
-RELEASES=https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download
+RELEASES=https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases/download
 RELAYS='@RELAYS@'   # tools/build-support/utilities.py writes the installer's list here
 
 fail() { echo "erhai-update: $*" >&2; exit 1; }

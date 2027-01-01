@@ -1,0 +1,403 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Build and stage prebuilt
+
+on:
+  workflow_call:
+    inputs:
+      upstream_tag:
+        required: true
+        type: string
+      version:
+        required: false
+        type: string
+        default: ''
+      mode:
+        description: 'artifact = CI only; draft = unpublished GitHub Draft; prerelease = immutable pre-release (never promotes to latest)'
+        required: false
+        type: string
+        default: 'draft'
+    secrets:
+      SYNC_TOKEN:
+        required: false
+      PRIVACY_DENY_REGEX:
+        required: false
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Upstream official release tag (e.g. v1.1.0)
+        required: true
+        type: string
+      version:
+        description: Target fork version without leading zeros (blank = auto CalVer YY.M.REV)
+        required: false
+        type: string
+        default: ''
+      mode:
+        description: Delivery stage (never directly publishes Latest; use promote-release.yml after soak testing)
+        required: false
+        type: choice
+        default: artifact
+        options:
+          - artifact
+          - draft
+          - prerelease
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: release-prebuilt
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'TakotsuboChen/onepluspad-2pro-macos-ext'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      container: ${{ steps.ver.outputs.container }}
+      mode: ${{ steps.ver.outputs.mode }}
+      commit: ${{ steps.ver.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: ver
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          REQ_VER: ${{ inputs.version }}
+          REQ_MODE: ${{ inputs.mode }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, subprocess, tomllib
+
+          mode = (os.environ['REQ_MODE'] or 'artifact').strip()
+          if mode not in ('artifact', 'draft', 'prerelease'):
+              raise SystemExit(f'Invalid mode {mode!r}; direct latest publish is disabled (use promote-release.yml).')
+
+          def parse_strict(v):
+              m = re.fullmatch(r'v?([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', v.strip())
+              if not m:
+                  raise SystemExit(f'Invalid SemVer/CalVer 3-part version (no leading zeros): {v!r}')
+              return tuple(int(x) for x in m.groups())
+
+          raw_rel = subprocess.check_output(
+              ['gh', 'api', '--paginate', '--slurp', f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100"],
+              text=True,
+          )
+          used_tags = set()
+          for page in json.loads(raw_rel):
+              for rel in page if isinstance(page, list) else ():
+                  if isinstance(rel, dict) and rel.get('tag_name'):
+                      used_tags.add(rel['tag_name'])
+          for line in subprocess.check_output(['git', 'tag', '-l'], text=True).splitlines():
+              if line.strip():
+                  used_tags.add(line.strip())
+
+          req = os.environ['REQ_VER'].strip()
+          up = os.environ['UPSTREAM_TAG'].strip()
+          if req:
+              cand = parse_strict(req)
+          else:
+              now = datetime.datetime.now(datetime.timezone.utc)
+              yy, mm = now.year % 100, now.month
+              prefix = f'v{yy}.{mm}.'
+              max_rev = 0
+              for t in used_tags:
+                  if t.startswith(prefix):
+                      tail = t[len(prefix):]
+                      if re.fullmatch(r'[1-9]\d*', tail):
+                          max_rev = max(max_rev, int(tail))
+              cand = (yy, mm, max_rev + 1)
+
+          ver = f'{cand[0]}.{cand[1]}.{cand[2]}'
+          tag = f'v{ver}'
+          if mode in ('draft', 'prerelease') and tag in used_tags:
+              raise SystemExit(f'Tag/release {tag} already exists; refusing to overwrite (immutable release policy).')
+
+          pin = tomllib.loads(open('pins/kernel-build.lock.toml', 'rb').read().decode())['container']
+          container = f"{pin['registry']}:{pin['image'].split(':', 1)[1]}"
+          commit = subprocess.check_output(['git', 'rev-parse', '--short=8', 'HEAD'], text=True).strip()
+          print(f'Planned build: {tag} (upstream {up}, mode={mode}, commit={commit}), container={container}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'version={ver}\ntag={tag}\ncontainer={container}\nmode={mode}\ncommit={commit}\n')
+          PY
+
+  build-kexts:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compile 7 modified kexts inside erhai-macos-build (no macos-26, no KDK)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER: ${{ needs.plan.outputs.container }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kext-work" "$RUNNER_TEMP/fork-kexts"
+          chmod 777 "$RUNNER_TEMP/kext-work" "$RUNNER_TEMP/fork-kexts"
+          docker pull "$CONTAINER"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GH_TOKEN \
+            -v "$GITHUB_WORKSPACE:/project:ro" \
+            -v "$RUNNER_TEMP/kext-work:/work" \
+            -v "$RUNNER_TEMP/fork-kexts:/out" \
+            "$CONTAINER" \
+            python3 /project/.github/scripts/build-fork-kexts.py --work /work --out /out
+          ls -lhR "$RUNNER_TEMP/fork-kexts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-kexts
+          path: ${{ runner.temp }}/fork-kexts
+          if-no-files-found: error
+          retention-days: 7
+
+  build-erhaistatus:
+    needs: plan
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      ERHAISTATUS_EXT_COMMIT: dbbd0e263f3b3b9f33d6ec6032b36854e8906f30
+      SIGNER_URL: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-macos-universal.tar.gz
+      SIGNER_SHA256: d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d
+    steps:
+      - name: Checkout ErhaiStatus-ext (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: TakotsuboChen/ErhaiStatus-ext
+          ref: dbbd0e263f3b3b9f33d6ec6032b36854e8906f30
+          path: erhaistatus-ext
+      - name: Checkout userland/wake-warm
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: userland/wake-warm
+          path: wake-warm-src
+      - name: Test, build, and sign ErhaiStatus-ext and erhai-wake-warm
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/erhaistatus-out" "$RUNNER_TEMP/wake-warm-out"
+          curl -fsSL -o "$RUNNER_TEMP/tools/rcodesign.tar.gz" "$SIGNER_URL"
+          echo "$SIGNER_SHA256  $RUNNER_TEMP/tools/rcodesign.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/tools/rcodesign.tar.gz" -C "$RUNNER_TEMP/tools" --strip-components 1 '*/rcodesign'
+          export SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          export SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          export CC="$(xcrun -f clang)"
+          export LD="$(xcrun -f ld)"
+          export LIPO="$(xcrun -f lipo)"
+          export SIGNER="$RUNNER_TEMP/tools/rcodesign"
+          export ARCHS="arm64"
+          (cd erhaistatus-ext && tests/run)
+          python3 - <<'PY'
+          import os, plistlib
+          from pathlib import Path
+          p = Path(os.environ['RUNNER_TEMP']) / 'tools/ErhaiStatus.entitlements.plist'
+          p.write_bytes(plistlib.dumps({'com.apple.private.tcc.allow': ['kTCCServiceAccessibility']}))
+          PY
+          python3 erhaistatus-ext/build.py "$RUNNER_TEMP/erhaistatus-out" \
+            --entitlements "$RUNNER_TEMP/tools/ErhaiStatus.entitlements.plist"
+          rm -rf "$RUNNER_TEMP/erhaistatus-out/obj"
+          lipo -info "$RUNNER_TEMP/erhaistatus-out/ErhaiStatus.app/Contents/MacOS/ErhaiStatus"
+          python3 wake-warm-src/userland/wake-warm/build.py "$RUNNER_TEMP/wake-warm-out"
+          lipo -info "$RUNNER_TEMP/wake-warm-out/install/usr/local/libexec/erhai-wake-warm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erhaistatus-ext
+          path: ${{ runner.temp }}/erhaistatus-out/ErhaiStatus.app
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erhai-wake-warm
+          path: ${{ runner.temp }}/wake-warm-out/install
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-and-stage:
+    needs: [plan, build-kexts, build-erhaistatus]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: fork-kexts
+          path: ${{ runner.temp }}/fork-kexts
+      - uses: actions/download-artifact@v4
+        with:
+          name: erhaistatus-ext
+          path: ${{ runner.temp }}/fork-kexts/erhaistatus/ErhaiStatus.app
+      - uses: actions/download-artifact@v4
+        with:
+          name: erhai-wake-warm
+          path: ${{ runner.temp }}/fork-kexts/wake-warm
+      - name: Free runner disk space for installer-build
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+          free -h
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd curl git python3
+      - name: Assemble and verify 7-asset release
+        env:
+          PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}
+          ERHAISTATUS_EXT_COMMIT: dbbd0e263f3b3b9f33d6ec6032b36854e8906f30
+        run: |
+          python3 .github/scripts/assemble-fork-release.py \
+            --upstream-tag "${{ inputs.upstream_tag }}" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --kexts "$RUNNER_TEMP/fork-kexts" \
+            --inputs "$RUNNER_TEMP/inputs" \
+            --work "$RUNNER_TEMP/work" \
+            --dist "$RUNNER_TEMP/dist"
+          ls -lh "$RUNNER_TEMP/dist"
+          cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS"
+      - name: Write job summary
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          {
+            echo "### Build summary: \`${TAG}\`"
+            echo "- **Mode**: \`${MODE}\`"
+            echo "- **Upstream baseline**: \`${UPSTREAM_TAG}\`"
+            echo "- **Fork commit**: \`${COMMIT}\`"
+            echo "- **Ref**: \`${GITHUB_REF_NAME}\`"
+            echo ""
+            echo "\`\`\`text"
+            cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}-${{ needs.plan.outputs.commit }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Stage GitHub Draft / immutable Pre-release (never Latest)
+        if: needs.plan.outputs.mode != 'artifact'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          TARGET_SHA=$(git rev-parse HEAD)
+          PREV_TAG=$(python3 - <<'PY'
+          import json, os, re, subprocess
+          raw = subprocess.check_output(
+              ['gh', 'api', '--paginate', '--slurp', f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100"],
+              text=True,
+          )
+          cur = os.environ['TAG']
+          calver = []
+          for page in json.loads(raw):
+              for rel in page if isinstance(page, list) else ():
+                  if not isinstance(rel, dict) or rel.get('draft'):
+                      continue
+                  t = rel.get('tag_name') or ''
+                  if t == cur:
+                      continue
+                  m = re.fullmatch(r'v([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', t)
+                  if m and int(m.group(1)) >= 26:
+                      calver.append((tuple(int(x) for x in m.groups()), t))
+          calver.sort()
+          print(calver[-1][1] if calver else 'v1.1.0')
+          PY
+          )
+          UPSTREAM_SHA=$(python3 - <<'PY'
+          import json, os, subprocess
+          tag = os.environ['UPSTREAM_TAG']
+          try:
+              ref = json.loads(subprocess.check_output(
+                  ['gh', 'api', f'repos/yzddmr6/onepluspad-2pro-macos/git/ref/tags/{tag}'], text=True))
+              obj = ref['object']
+              if obj.get('type') == 'tag':
+                  obj = json.loads(subprocess.check_output(
+                      ['gh', 'api', f"repos/yzddmr6/onepluspad-2pro-macos/git/tags/{obj['sha']}"], text=True))['object']
+              print(obj['sha'][:8])
+          except Exception:
+              print('')
+          PY
+          )
+          COMPARE_BASE="${UPSTREAM_SHA:-$PREV_TAG}"
+          SUMS=$(cat "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS")
+          SUMS_SHA=$(sha256sum "$RUNNER_TEMP/dist/PREBUILT-SHA256SUMS" | awk '{print $1}')
+          if [ "$MODE" = "prerelease" ]; then
+            NOTICE=$'> [!WARNING]\n> 预发布测试版，日常使用请停留在最新正式版。'
+          else
+            NOTICE=$'> [!NOTE]\n> 待验收草稿，尚未公开发布。'
+          fi
+          NOTES=$(cat <<EOF
+          基于上游 \`${UPSTREAM_TAG}\`。
+
+          ${NOTICE}
+
+          ### 变更摘要
+
+          - 请在此补充面向用户的改动说明与已知问题。
+
+          ### 参与测试与反馈
+
+          请在[本仓库提交 Issue](https://github.com/${GITHUB_REPOSITORY}/issues/new?title=%5B${TAG}%5D+) 并附上以下信息，提交前请删除序列号：
+
+          - 平板型号与 macOS 版本
+          - 当前 Android 槽位，如 \`_a\` 或 \`_b\`
+          - 如涉及外置盘，附上硬盘盒主控型号与实际连接速率
+          - 测试结果或复现步骤
+          - 有条件时附上 \`dmesg\` 或安装器日志
+
+          ### 校验
+
+          快速校验：\`gh release verify ${TAG} -R ${GITHUB_REPOSITORY}\`
+
+          <details>
+          <summary>SHA-256 校验值与构建信息</summary>
+
+          构建提交 \`${COMMIT}\` · [工作流记录](${RUN_URL})
+
+          \`\`\`text
+          ${SUMS}
+          ${SUMS_SHA}  PREBUILT-SHA256SUMS
+          \`\`\`
+
+          Linux 使用 \`sha256sum -c PREBUILT-SHA256SUMS --ignore-missing\`；macOS 使用 \`shasum -a 256 -c PREBUILT-SHA256SUMS\`；Windows PowerShell 核对 \`Get-FileHash\` 输出时需去掉 GitHub 界面显示的 \`sha256:\` 前缀。
+
+          </details>
+
+          **Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${COMPARE_BASE}...${TAG}
+          EOF
+          )
+          # Always create as Draft first so all 7 assets upload cleanly before locking under Immutable Releases.
+          gh release create "$TAG" "$RUNNER_TEMP"/dist/* \
+            --draft \
+            --target "$TARGET_SHA" \
+            --title "$TAG" \
+            --notes "$NOTES"
+          if [ "$MODE" = "prerelease" ]; then
+            gh release edit "$TAG" --draft=false --prerelease
+            echo "Published immutable pre-release $TAG (NOT marked Latest)."
+          else
+            echo "Created Draft release $TAG awaiting manual review and soak verification."
+          fi

@@ -28,7 +28,7 @@ ARCHIVE_NAMES = {
 }
 # The installation environment: a release asset of its own, since it carries the list of the other assets' digests.
 INSTALLER_NAME = 'installer.img'
-DEFAULT_RELEASE_BASE = 'https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download'
+DEFAULT_RELEASE_BASE = 'https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases/download'
 
 # Paths or suffixes that must never appear in any prebuilt release archive.
 FORBIDDEN_SUBSTRINGS = (

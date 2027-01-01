@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, give_to_macos, need, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, PARTITIONS, give_to_macos, need, plan, plan_external, shares
 import seed_settings  # in image/, which main puts on the path
 
 RELEASE = Path('/opt/erhai/release.json')
@@ -33,6 +33,7 @@ HOST = '/run/installer-host'
 STEPS = {
     'install': ('check', 'partition', 'download', 'assemble', 'boot'),
     'reinstall-macos': ('check', 'partition', 'download', 'assemble', 'boot'),
+    'install-external': ('check', 'partition', 'download', 'assemble', 'boot'),
     'update': ('check', 'download', 'boot'),
     'new-macos': ('check', 'download', 'assemble', 'boot'),   # an update whose macOS is not the installed one
     'update-installer': ('check', 'download'),
@@ -108,10 +109,16 @@ class Progress:
             return
         if self.state[name] == 'pending':
             self.activate(name)
+        prev_done = self.done[name]
         if total:
             self.total[name] = total
         self.done[name] = min(done, self.total[name])
         now = time.monotonic()
+        if self.done[name] < prev_done:
+            # A sub-phase (e.g. local BLKZEROOUT before real downloads) restarted the step counter; reset rate history.
+            self.started[name] = (now, self.done[name])
+            self.samples[name] = [self.started[name]]
+            return
         samples = self.samples[name]
         samples.append((now, self.done[name]))
         # The first sample kept is the count at the start of any window rate() can still ask for.
@@ -178,6 +185,7 @@ class Server(tablet.Events):
         self.sizes = {}   # GiB by system, of the layout chosen
         self.change = None   # what an update does to macOS (TabletInstaller.new_macos)
         self.checking = None   # the thread of the release check the welcome screen waits for
+        self.include_prerelease = False
         self.target_release = None
         self.confirmed = confirmed   # the user confirmed an update before this start, and has chosen nothing else since
         self.region = 'zh_CN'
@@ -232,6 +240,42 @@ class Server(tablet.Events):
         while not Path(HOST).exists():
             time.sleep(1)
         self.guarded(self.yield_to_host)
+
+    def refresh_external_usb(self):
+        """Re-scan attached USB-C NVMe drives while idle on the welcome screen (e.g. after unplugging the PC cable)."""
+        def idle():
+            return (self.probe is not None and not self.stopping and self.checking is None
+                    and not (self.worker and self.worker.is_alive())
+                    and (self.current() or {}).get('screen') == 'welcome'
+                    and not Path(HOST).exists())
+        if not idle() or not self.turn.acquire(blocking=False):
+            return False
+        try:
+            if not idle():
+                return False
+            try:
+                found = tablet.find_external_usb_disk(self.probe.path)
+                ext_macos = self.probe.external_macos
+                if self.probe.existing in ('external-macos', 'linux-external-macos'):
+                    ext_macos = tablet.find_external_macos(self.probe.path) if found is not None else None
+            except OSError:
+                return False
+            if found == self.probe.external_usb_disk and ext_macos == self.probe.external_macos:
+                return False
+            self.probe.external_usb_disk = found
+            self.probe.external_macos = ext_macos
+            self.send(self.welcome())
+            return True
+        finally:
+            self.turn.release()
+
+    def watch_external_usb(self, interval=1.5):
+        while not self.stopping:
+            time.sleep(interval)
+            try:
+                self.refresh_external_usb()
+            except Exception as error:
+                self.report(f'USB rescan skipped: {error}')
 
     # The tablet.
 
@@ -308,7 +352,7 @@ class Server(tablet.Events):
                     installed=installed, modes=modes,
                     change=probe.macos_change(self.esp['version'])[1] if 'update' in modes and
                     self.esp['version'].get('macos') != self.release.get('macos') else None,
-                    update_check=None)
+                    update_check=None, include_prerelease=self.include_prerelease)
 
     def show_check(self, state, version=None, detail=None):
         """The welcome screen with a release check's state; Back to it later shows it without."""
@@ -325,7 +369,10 @@ class Server(tablet.Events):
         """The release check, in a thread of its own: the buttons work while the network takes its time."""
         latest = failure = None
         try:
-            latest = self.latest_release()
+            try:
+                latest = self.latest_release(include_prerelease=self.include_prerelease)
+            except TypeError:
+                latest = self.latest_release()
         except Exception as error:
             self.report(f'Release check failed: {error}')
             failure = ' '.join(str(error).split())[:300] or type(error).__name__
@@ -473,10 +520,30 @@ class Server(tablet.Events):
             {'linux'} if probe.existing == 'linux' else set())
         layout = self.layout or installed
         keep, erase = [], []
+        ext_sizes = None
         if self.mode == 'install':
             erase = ['android_data'] + [f'{s}_data' for s in ('linux', 'macos') if s in had]
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
+        elif self.mode == 'install-external' or (self.mode == 'reinstall-macos' and probe.external_macos is not None):
+            has_esp = any(p.name == 'macos_esp' for p in probe.table.parts) and any(
+                p.name == 'macos_nvram' for p in probe.table.parts)
+            erase = ['external_disk'] if has_esp else ['external_disk', 'android_data']
+            keep = ([k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
+                     if s in had] if has_esp else ['android_system'])
+            table = None
+            ext_info = probe.external_macos if probe.external_macos is not None else probe.external_usb_disk
+            if ext_info is not None:
+                try:
+                    src_table = probe.table if has_esp else plan_external(probe.table)
+                    ext_sizes = []
+                    for system in reversed(LAYOUT_SYSTEMS[layout]):
+                        if system == 'macos':
+                            ext_sizes.append([system, ext_info['size'] // GIB])
+                        elif all(any(p.name == name for p in src_table.parts) for name in PARTITIONS[system]):
+                            ext_sizes.append([system, sum(src_table.part(name).size for name in PARTITIONS[system]) // GIB])
+                except ValueError:
+                    ext_sizes = None
         elif self.mode == 'reinstall-macos':
             erase = ['macos_data']
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
@@ -490,15 +557,24 @@ class Server(tablet.Events):
         elif self.mode in ('update', 'update-installer'):
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'),
                                    ('macos', 'macos_data')) if s in had]
-            table = probe.table if self.mode == 'update' else None
+            if self.mode == 'update' and probe.external_macos is not None:
+                table = None
+                ext_sizes = [[system, probe.external_macos['size'] // GIB if system == 'macos'
+                              else sum(probe.table.part(name).size for name in PARTITIONS[system]) // GIB]
+                             for system in reversed(LAYOUT_SYSTEMS[layout])]
+            else:
+                table = probe.table if self.mode == 'update' else None
+                ext_sizes = None
         else:
             erase, keep, layout, table = ['all'], ['android_system'], None, None
-        sizes = [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())]
+        sizes = ext_sizes if ext_sizes is not None else (
+            [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())])
         progress = self.new_progress()
         seconds = sum(progress.total[n] / nominal_rate(n) for n in progress.steps)
         return dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),
                     reserved=self.reserved(layout), change=self.shown_change(), relays=list(self.relays()),
-                    target_version=self.target_release['version'] if self.target_release else None)
+                    target_version=self.target_release['version'] if self.target_release else None,
+                    target_prerelease=bool(self.target_release and self.target_release.get('prerelease')))
 
     def relays(self):
         """The relays of GitHub's files to offer, by the name shown."""
@@ -623,8 +699,25 @@ class Server(tablet.Events):
         active = [n for n in self.progress.steps if self.progress.state[n] == 'active']
         return active[-1] if active else self.progress.steps[0]
 
+    def _dmesg_tail(self):
+        if not Path('/etc/erhai-installer.json').is_file():
+            return ''
+        try:
+            out = subprocess.run(['dmesg'], capture_output=True, text=True, timeout=3, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        lines = out.splitlines()
+        pattern = re.compile(r'usb|uas|scsi|\bsd[a-z]+\b|\bloop\d*\b|i/o|reset|disconnect|ext4|nvme|error', re.I)
+        hits = [line for line in lines if pattern.search(line)][-80:]
+        tail = lines[-30:]
+        merged = hits + [line for line in tail if line not in hits]
+        return '\n'.join(merged)
+
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
+        kernel_log = self._dmesg_tail()
+        if kernel_log:
+            self.report('DMESG\n' + kernel_log)
         log = self.flush_log()
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
         self.send(dict(screen='error', step=step, detail=detail, log=log))
@@ -671,6 +764,10 @@ class Server(tablet.Events):
                 if self.esp.get('default') != target:
                     raise RuntimeError('Could not verify the default system on the ESP')
                 self.send(self.welcome(saved=True))
+        elif kind == 'include_prerelease' and screen == 'welcome':
+            self.include_prerelease = bool(action.get('value'))
+            self.checking = None
+            self.send(self.welcome())
         elif kind == 'check_update' and screen == 'welcome':
             self.mode = 'check-update'
             self.change = self.target_release = None
@@ -687,8 +784,13 @@ class Server(tablet.Events):
             self.change = self.target_release = None
             self.account = {}
             self.layout, self.sizes = None, {}
-            if self.mode in ('install', 'reinstall-macos', 'resize'):
+            if self.mode in ('install', 'resize') or (self.mode == 'reinstall-macos' and self.probe.external_macos is None):
                 self.send(self.layouts())
+            elif self.mode in ('install-external', 'reinstall-macos'):
+                has_linux = self.probe.existing in ('linux', 'linux-macos', 'linux-external-macos')
+                self.layout = self.probe.installed_layout() if self.mode == 'reinstall-macos' else (
+                    'android-linux-macos' if has_linux else 'android-macos')
+                self.send(dict(screen='account', error=None))
             elif self.mode == 'update':
                 self.plan_update()
                 self.send(self.wifi(networks=self.scan()) if self.lacks_network() else self.confirm())
@@ -771,6 +873,7 @@ def main():
     server = Server(send, release=release, confirmed='erhai.update' in Path('/proc/cmdline').read_text().split())
     server.start()
     threading.Thread(target=server.watch_host, daemon=True).start()
+    threading.Thread(target=server.watch_external_usb, daemon=True).start()
     for line in ui.stdout:
         try:
             action = json.loads(line)

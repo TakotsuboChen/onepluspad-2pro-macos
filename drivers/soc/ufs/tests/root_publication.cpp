@@ -191,23 +191,45 @@ void testNoSystemDisk ()
   // Earlier versions kept the system volume and the Data overlay in two partitions: neither is the system disk.
   gpt.parts.back () = {kApfs, 98254848, 110835711, "macos_root"};
   gpt.parts.push_back ({kApfs, 110835712, 124196858, "macos_data"});
-  assert (refused (gpt, "no macos partition"));
+  // External USB root boot: findStoreLayout() keeps NativeUfs ready with macos={0,0} and unique macos_nvram.
+  Found ext = find (gpt);
+  assert (ext.ok && !strcmp (ext.why, "no macos partition") && !ext.layout.macos.first && !ext.layout.macos.last);
+  assert (ext.layout.nvram.first == 98252800 && ext.layout.nvram.last == 98254847);
+  // Duplicate macos partitions, duplicate macos_nvram, and corrupt CRCs still fail or clear nvram.
+  Gpt dup;
+  dup.parts.back () = {kApfs, 98254848, 110835711, "macos"};
+  dup.parts.push_back ({kApfs, 110835712, 124196858, "macos"});
+  assert (refused (dup, "duplicate macos partition"));
+  Gpt badHdr;
+  badHdr.parts.pop_back ();
+  badHdr.breakHeaderCrc = true;
+  assert (refused (badHdr, "GPT header CRC/revision"));
+  Gpt badEnt;
+  badEnt.parts.pop_back ();
+  badEnt.breakEntriesCrc = true;
+  assert (refused (badEnt, "GPT entries CRC"));
+  Gpt dupNvram;
+  dupNvram.parts.pop_back ();
+  dupNvram.parts[5].last = 98253823;
+  dupNvram.parts.insert (dupNvram.parts.begin () + 6, {kNvram, 98253824, 98254847, "macos_nvram"});
+  Found dupNvramFound = find (dupNvram);
+  assert (dupNvramFound.ok && !dupNvramFound.layout.macos.first && !dupNvramFound.layout.nvram.first);
   // Only the Apple APFS type with the exact name counts.
   gpt = {};
   gpt.parts.back ().type = kLinux;
-  assert (refused (gpt, "no macos partition"));
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.back ().name = "macos1";
-  assert (refused (gpt, "no macos partition"));
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.back ().name = "maco";
-  assert (refused (gpt, "no macos partition"));
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.back ().name = "MACOS";
-  assert (refused (gpt, "no macos partition"));
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   gpt = {};
   gpt.parts.pop_back ();
-  assert (refused (gpt, "no macos partition"));
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
 }
 
 void testEntryCount ()
@@ -223,13 +245,13 @@ void testEntryCount ()
   found = find (gpt);
   assert (found.ok && gReads.size () == 2 && gReads[1].blocks == 1);
   gpt.count = 4;
-  assert (refused (gpt, "no macos partition"));
+  { Found nm = find (gpt); assert (nm.ok && !strcmp (nm.why, "no macos partition") && !nm.layout.macos.first); }
   assert (gReads.size () == 2 && gReads[1].blocks == 1);
   // An entry with no type GUID is unused, whatever its name.
   gpt = {};
   gpt.parts.back ().type = kUnused;
   found = find (gpt);
-  assert (!found.ok && !strcmp (found.why, "no macos partition"));
+  assert (found.ok && !strcmp (found.why, "no macos partition") && !found.layout.macos.first);
 }
 
 void testDuplicate ()

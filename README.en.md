@@ -1,4 +1,31 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# onepluspad-2pro-macos-ext
+
+Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) (default branch: `ext`; `main` and `dev` mirror upstream verbatim, not affiliated with upstream).
+
+This fork collects features that upstream explicitly declines or does not plan to support. Send general fixes upstream first (branch from `origin/dev`); upstream-declined features are welcome in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) or PRs.
+
+[![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
+
+| Included extensions | Status | Notes |
+| :--- | :--- | :--- |
+| External USB-C NVMe boot and VBUS-cut sleep | Available | Runs macOS from an external drive (`1.01 GiB` internal UFS used) and cuts 5 V VBUS in sleep (~1% overnight); see [docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md) |
+| Prerelease channel toggles | Available | Both `ErhaiStatus-ext` and the boot menu default to stable releases, with opt-in prerelease toggles |
+
+- **Download and guide**: [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) · [External NVMe guide](docs/EXTERNAL_NVME.md) (in Chinese)
+
+### Install or upgrade with an AI agent
+
+The internal UFS install path is still intact (real-hardware regressions so far have only been run on external USB-C NVMe). Paste the prompt below to use this fork; the upstream `AGENT-INSTALL.md` prompt further down only covers internal UFS.
+
+```text
+Pick a release from https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases rather than upstream. If installing to external USB-C NVMe, read https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md in full first; if installing to internal UFS, refer to https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/main/docs/AGENT-INSTALL.md for the partitioning steps. Confirm with me before taking any action: whether to use the latest stable release or a prerelease, internal UFS or external USB-C NVMe, tablet model and active Android slot a or b, and fresh install vs non-destructive upgrade; for external NVMe, also confirm the enclosure, target whole disk, and whether macos_esp already exists (stock tablets wipe internal Android once). Never click the internal UFS clean install when targeting external NVMe, and never overwrite IDENTITY.BIN, erase disks, or auto-reboot without explicit confirmation.
+```
+
+<sub>Upstream README follows verbatim below. Where it differs, this section and the corresponding extension docs take precedence.</sub>
+
+---
+
 <div align="center">
 
 # Native macOS on the OnePlus Pad 2 Pro
