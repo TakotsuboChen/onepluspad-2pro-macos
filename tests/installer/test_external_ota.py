@@ -776,6 +776,18 @@ class ExternalOtaTests(unittest.TestCase):
         self.assertEqual(sent[-1]['note'], 'unmarked-b')
         self.assertEqual(sent[-1]['reboot_in'], 0)
 
+    def test_complete_passes_active_boot_part_to_boot_slot(self):
+        import contextlib, main as inst_main
+        inst = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
+        inst.boot_part = 'boot_b'
+        inst.table = self._external_ufs_table()
+        inst.channel = mock.Mock()
+        inst.mounted_esp = lambda _esp, write=False: contextlib.nullcontext()
+        with mock.patch.object(inst_main.boot_slot, 'request', return_value=True) as req:
+            inst.complete()
+        req.assert_called_once_with(inst.channel, inst_main.CFG['disk'] + '16', part_name='boot_b')
+        self.assertFalse(inst.boot_unmarked)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -286,11 +286,11 @@ class Installer:
                                  'nothing was written') from error
 
     def complete(self):
-        """The end of every transaction that leaves macOS whole. boot_a is marked whether or not this run wrote it: its starts have
-        been counted since it was first written. The starts of macOS that failed were of the files before. The record of an
-        installation that stopped part way goes last: until then that installation can be resumed."""
+        """The end of every transaction that leaves macOS whole. The active boot slot is marked whether or not this run wrote it:
+        its starts have been counted since it was first written. The starts of macOS that failed were of the files before. The
+        record of an installation that stopped part way goes last: until then that installation can be resumed."""
         esp = CFG['disk'] + str(self.table.part('macos_esp').number)
-        self.boot_unmarked = not boot_slot.request(self.channel, esp)
+        self.boot_unmarked = not boot_slot.request(self.channel, esp, part_name=getattr(self, 'boot_part', 'boot_a'))
         self.channel.run('installer-device clear-guard')
         with self.mounted_esp(esp, write=True):
             self.channel.run('rm -f /run/esp/' + STATE)
