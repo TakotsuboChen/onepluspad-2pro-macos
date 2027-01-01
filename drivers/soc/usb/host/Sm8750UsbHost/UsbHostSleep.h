@@ -27,6 +27,8 @@ namespace sm8750usbhost {
 // ErhaiAdsp.cpp:65), and Sm8750Dpu (50000, DpuSlices.cpp:1466 / drivers/soc/display/dpu/SleepScanout.h:17), and before willEnterFullWake()
 // sends kIOMessageSystemWillPowerOn (which can deadlock waiting on an external USB root disk if clocks stay gated).
 constexpr uint32_t kWakeActionPriority = 40000u;
+// Non-blocking VBUS restore kickoff strictly after ErhaiAdsp (80000) and before Sm8750Dpu (50000).
+constexpr uint32_t kVbusPreWakePriority = 75000u;
 
 // xHCI operational register bits (drivers/usb/host/xhci.h:136,141-142,169-177).
 constexpr uint32_t kUsbCmdHseie = 1u << 3;
@@ -115,6 +117,9 @@ struct HostPmState {
     ackPending = false;
     return ack;
   }
+
+  // Defer back to portThread (keeping suspended=true) if PostResume VBUS restore timed out or failed.
+  void abortPreResume() { preResuming = false; }
 
   Action nextAction()
   {

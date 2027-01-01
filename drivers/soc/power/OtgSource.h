@@ -41,7 +41,8 @@ struct OtgSource {
     uint32_t value(Step s) const { return s == Current ? boostMa : s != Off; }
 
     // External-root s2idle cut/restore: Off cancels pending boost; restore always issues a real On write.
-    void requestSleepCut(bool cut) {
+    void requestSleepCut(bool cut, uint64_t now) {
+        commandAt = now;
         retryAt = 0;
         if (cut) {
             sleepCut = true;

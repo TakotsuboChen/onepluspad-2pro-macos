@@ -211,6 +211,33 @@ void testPmStateRaces()
     CHECK(pm.consumeAck());
     CHECK(pm.nextAction() == HostPmState::Action::none);
   }
+  // Pre-resume timeout abort keeps suspended=true so portThread runs full retry after kOn.
+  {
+    HostPmState pm;
+    CHECK(pm.requestOff());
+    CHECK(pm.nextAction() == HostPmState::Action::suspend);
+    CHECK(pm.finishSuspend(true));
+    CHECK(pm.beginPreResume());
+    CHECK(pm.preResuming && pm.suspended && !pm.mmioAllowed());
+    pm.abortPreResume();
+    CHECK(!pm.preResuming && pm.suspended && !pm.mmioAllowed());
+    CHECK(pm.requestOn());
+    CHECK(pm.nextAction() == HostPmState::Action::resume);
+    CHECK(pm.finishResume(true));
+    CHECK(pm.mmioAllowed());
+  }
+  // Pre-resume success clears suspended so subsequent kOn returns kAckNow without double-resume.
+  {
+    HostPmState pm;
+    CHECK(pm.requestOff());
+    CHECK(pm.nextAction() == HostPmState::Action::suspend);
+    CHECK(pm.finishSuspend(true));
+    CHECK(pm.beginPreResume());
+    CHECK(!pm.finishPreResume(true));
+    CHECK(!pm.suspended && !pm.preResuming && !pm.mmioAllowed());
+    CHECK(!pm.requestOn());
+    CHECK(pm.mmioAllowed());
+  }
   // kOff arriving in the Action::ackOnly window must not be swallowed by consumeAck(); suspend must run first.
   {
     HostPmState pm;

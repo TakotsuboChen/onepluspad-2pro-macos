@@ -106,8 +106,10 @@ int main()
     p.o.notified(kOn, p.now); p.send(); p.o.reset(true); p.settle();
     assert(p.is({{64, 1250}, {17, 1}, {18, 1}}) && !p.o.requested());
 
-    // Sleep cut suppresses OTG_ENABLE (and keeps Off retryable); wake restore issues Current + On.
-    p.o.requestSleepCut(true);
+    // Sleep cut suppresses OTG_ENABLE (and keeps Off retryable); wake restore updates commandAt and issues Current + On.
+    p.now = 50000;
+    p.o.requestSleepCut(true, p.now);
+    assert(p.o.commandAt == 50000);
     assert(p.o.due(true, p.now) == OtgSource::Off);
     p.send();
     assert(p.o.sleepCut && !p.o.requested());
@@ -118,14 +120,16 @@ int main()
     p.now += Levers::retryMs;
     p.settle();
     assert(p.is({{24, 0}, {24, 0}}));
-    p.o.requestSleepCut(false);
+    p.now = 80000;
+    p.o.requestSleepCut(false, p.now);
+    assert(p.o.commandAt == 80000);
     assert(!p.o.sleepCut && p.o.wakeRestore && p.o.requested());
     p.settle();
-    assert(p.is({{64, 1250}, {24, 1}}) && !p.o.wakeRestore);
+    assert(p.is({{64, 1250}, {24, 1}}) && !p.o.wakeRestore && p.last().at == 80000 && p.last().answerMs == 4);
     p.o.reset(true);
     p.settle();
     p.log.clear();
-    p.o.requestSleepCut(false);
+    p.o.requestSleepCut(false, p.now += 100);
     p.o.cancelWakeRestore();
     p.settle();
     assert(p.is({}));

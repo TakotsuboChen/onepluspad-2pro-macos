@@ -775,7 +775,7 @@ static void supplyPort(uint64_t now) {
     const bool vbusCutNow = sleepVbusCutReq;
     sleepVbusApplyPending = false;
     IOLockUnlock(runtime.lock);
-    if (applyVbus) otg.requestSleepCut(vbusCutNow);
+    if (applyVbus) otg.requestSleepCut(vbusCutNow, now);
     if (otg.inFlight && b.last_set_done != session.setDone && b.last_set.tag == otg.kTag) {
         const OtgSource::Step doneStep = otg.inFlight;
         const int32_t res = b.last_set_result;
@@ -794,7 +794,12 @@ static void supplyPort(uint64_t now) {
     }
     const PumpRoute &r = session.model.supply.pump;
     const OtgSource::Step step = otg.due(!r.open && !r.closing, now);
-    if (step && !pagani_bm_set(&b, PBM_OP_USB_SET, OtgSource::property(step), otg.value(step), otg.kTag)) otg.sent(step, now);
+    if (step) {
+        const int qrc = vbusUrgent
+            ? pagani_bm_set_front(&b, PBM_OP_USB_SET, OtgSource::property(step), otg.value(step), otg.kTag)
+            : pagani_bm_set(&b, PBM_OP_USB_SET, OtgSource::property(step), otg.value(step), otg.kTag);
+        if (!qrc) otg.sent(step, now);
+    }
     publishOtg();
 }
 static void answered(int32_t result, uint64_t now) {
@@ -1121,7 +1126,7 @@ static void worker(void *, wait_result_t) {
             if (session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
-            if ((ready && pumping()) || penWait) {
+            if ((ready && pumping()) || penWait || sleepVbusPending) {
                 assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&runtime.wake), THREAD_UNINT,
                                                  TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
                 IOLockUnlock(runtime.lock);
@@ -1211,9 +1216,9 @@ static bool start(IOService *service) {
 }
 }
 
-// Cut or restore the 5 V OTG boost across external-root s2idle (USB_OTG_VBUS_ENABLE {0x33, 24}).
-// Returns 0 when confirmed, -19 (ENODEV) if no channel or external source attached, -5 (EIO) if refused, -60 (ETIMEDOUT).
-extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
+// Non-blocking start for cutting or restoring the 5 V OTG boost across external-root s2idle (USB_OTG_VBUS_ENABLE {0x33, 24}).
+// Returns 0 when queued (with *seqOut set), or -19 (ENODEV) if no channel or charger service is ready.
+extern "C" int erhai_power_sleep_vbus_start(bool cut, uint32_t *seqOut) {
     IOLock *lock = __atomic_load_n(&erhaipower::snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return -19;
     IOLockLock(lock);
@@ -1228,18 +1233,38 @@ extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
     const uint32_t seq = ++erhaipower::sleepVbusSeq;
     erhaipower::refreshNow = true;
     erhaipower::signal();
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
-    while (erhaipower::sleepVbusDone != seq &&
-           IOLockSleepDeadline(lock, &erhaipower::sleepVbusWait, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+    IOLockUnlock(lock);
+    if (seqOut) *seqOut = seq;
+    return 0;
+}
+
+extern "C" int erhai_power_sleep_vbus_wait(uint32_t seq, uint32_t timeoutMs) {
+    IOLock *lock = __atomic_load_n(&erhaipower::snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return -19;
+    IOLockLock(lock);
+    if (erhaipower::sleepVbusDone != seq && seq == erhaipower::sleepVbusSeq) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+        while (erhaipower::sleepVbusDone != seq && seq == erhaipower::sleepVbusSeq &&
+               IOLockSleepDeadline(lock, &erhaipower::sleepVbusWait, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+        }
     }
     const int rc = erhaipower::sleepVbusDone == seq ? erhaipower::sleepVbusResult : -60;
-    if (erhaipower::sleepVbusDone != seq) {
+    if (erhaipower::sleepVbusDone != seq && seq == erhaipower::sleepVbusSeq) {
         erhaipower::sleepVbusPending = false;
         erhaipower::sleepVbusApplyPending = false;
     }
     IOLockUnlock(lock);
     return rc;
+}
+
+// Cut or restore the 5 V OTG boost across external-root s2idle (USB_OTG_VBUS_ENABLE {0x33, 24}).
+// Returns 0 when confirmed, -19 (ENODEV) if no channel or external source attached, -5 (EIO) if refused, -60 (ETIMEDOUT).
+extern "C" int erhai_power_sleep_vbus(bool cut, uint32_t timeoutMs) {
+    uint32_t seq = 0;
+    const int startRc = erhai_power_sleep_vbus_start(cut, &seq);
+    if (startRc != 0) return startRc;
+    return erhai_power_sleep_vbus_wait(seq, timeoutMs);
 }
 
 extern "C" uint64_t erhai_power_charge_state(void) {

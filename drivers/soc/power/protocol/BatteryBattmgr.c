@@ -212,6 +212,20 @@ int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t valu
     return 0;
 }
 
+int pagani_bm_set_front(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag)
+{
+    if (!set_allowed(b, opcode, property)) return -2;
+    if (b->queued >= PBM_PENDING_SETS) {b->sets_dropped++; return -1;}
+    for (uint32_t i = b->queued; i > 0; --i) b->queue[i] = b->queue[i - 1];
+    b->queued++;
+    PbmSet *s = &b->queue[0];
+    s->opcode = opcode;
+    s->property = property;
+    s->value = value;
+    s->tag = tag;
+    return 0;
+}
+
 int pagani_bm_busy(const PbmState *b) {return b->in_flight || b->set_in_flight;}
 
 uint32_t pagani_bm_next(PbmState *b, uint8_t out[PBM_REQUEST_BYTES])

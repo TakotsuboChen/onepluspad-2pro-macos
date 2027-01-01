@@ -119,6 +119,8 @@ uint32_t pagani_bm_enable_request(uint8_t out[PBM_NOTIFY_REQUEST_BYTES]);
 void pagani_bm_refresh(PbmState *b, int slow);
 /* Queues a write. 0 queued; -1 full; -2 refused (a vendor property before the OPLUS layout is known, or an unknown opcode). */
 int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag);
+/* Queues an urgent write at the head of the pending queue (ahead of queued non-urgent sets). Same return codes. */
+int pagani_bm_set_front(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag);
 /* The next request: a queued write first, else the running cycle's next field; 0 when nothing is to be sent now. */
 uint32_t pagani_bm_next(PbmState *b, uint8_t out[PBM_REQUEST_BYTES]);
 /* The owner's request timer ran out: the field is skipped, or the write finishes as timed out. */

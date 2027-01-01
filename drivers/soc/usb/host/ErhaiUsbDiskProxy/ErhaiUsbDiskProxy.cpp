@@ -43,11 +43,17 @@ namespace {
 
 using namespace erhaiusbproxy;
 
-constexpr uint32_t kScratchBytes = 65536;
+constexpr uint32_t kScratchBytes = 262144;
 constexpr unsigned kQueueCap = 1024;
 constexpr unsigned kWrapCap = 512;
 constexpr unsigned kDefaultMaxQd = 16;
 constexpr unsigned kOpRingCap = 32;
+
+uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
 
 uint32_t parseMaxQd() {
     uint32_t v = 0;
@@ -162,57 +168,106 @@ void syncDone(void *target, void *, IOReturn status, UInt64 actualByteCount) {
     syncWaitRelease(w);
 }
 
-IOReturn readBlocksSync(IOBlockStorageDevice *dev, IOBufferMemoryDescriptor *outMd, UInt64 blockSize,
-                        UInt64 block, UInt64 count, uint32_t timeoutMs, IOLock *) {
-    if (!dev || !outMd || blockSize == 0 || count == 0) return kIOReturnNotReady;
-    const UInt64 bytes = count * blockSize;
-    if (bytes / blockSize != count || bytes > kScratchBytes) return kIOReturnBadArgument;
-    uint8_t *dst = static_cast<uint8_t *>(outMd->getBytesNoCopy());
-    if (!dst) return kIOReturnNoMemory;
-    // Dedicated buffer so a timed-out read never overwrites shared scratch on late completion.
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionIn, size_t(bytes), 4096);
-    SyncWait *w = static_cast<SyncWait *>(IOMallocZero(sizeof(SyncWait)));
-    IOLock *lk = IOLockAlloc();
-    if (!md || !w || !lk) {
-        if (lk) IOLockFree(lk);
-        if (w) IOFree(w, sizeof(SyncWait));
-        OSSafeReleaseNULL(md);
-        return kIOReturnNoMemory;
+// Reusable pre-prepared DMA read buffer (zero memcpy on normal completion; orphaned to late completion on timeout).
+struct SyncBuf {
+    IOBufferMemoryDescriptor *md = nullptr;
+    SyncWait *w = nullptr;
+    IOLock *lk = nullptr;
+    size_t cap = 0;
+
+    bool ensure(size_t bytes) {
+        if (bytes == 0 || bytes > kScratchBytes) return false;
+        if (md && w && lk && cap >= bytes) return true;
+        release();
+        md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionIn, kScratchBytes, 4096);
+        w = static_cast<SyncWait *>(IOMallocZero(sizeof(SyncWait)));
+        lk = IOLockAlloc();
+        if (!md || !w || !lk) {
+            if (lk) IOLockFree(lk);
+            if (w) IOFree(w, sizeof(SyncWait));
+            OSSafeReleaseNULL(md);
+            lk = nullptr; w = nullptr; md = nullptr; cap = 0;
+            return false;
+        }
+        if (md->prepare(kIODirectionIn) != kIOReturnSuccess) {
+            IOLockFree(lk);
+            IOFree(w, sizeof(SyncWait));
+            md->release();
+            lk = nullptr; w = nullptr; md = nullptr; cap = 0;
+            return false;
+        }
+        w->refs = 1;
+        w->lock = lk;
+        w->md = md;
+        cap = kScratchBytes;
+        return true;
     }
-    IOReturn prep = md->prepare(kIODirectionIn);
-    if (prep != kIOReturnSuccess) {
-        IOLockFree(lk);
-        IOFree(w, sizeof(SyncWait));
-        md->release();
-        return prep;
+
+    void release() {
+        if (w) {
+            syncWaitRelease(w);
+        } else {
+            if (lk) IOLockFree(lk);
+            if (md) md->release();
+        }
+        md = nullptr; w = nullptr; lk = nullptr; cap = 0;
     }
-    w->refs = 2;
-    w->lock = lk;
-    w->md = md;
-    IOStorageCompletion comp = {w, syncDone, nullptr};
-    IOStorageAttributes attr = {};
-    IOReturn r = dev->doAsyncReadWrite(md, block, count, &attr, &comp);
-    if (r == kIOReturnSuccess) {
+
+    IOReturn read(IOBlockStorageDevice *dev, UInt64 blockSize, UInt64 block, UInt64 count,
+                  uint32_t timeoutMs, const uint8_t **outPtr) {
+        if (!dev || blockSize == 0 || count == 0) return kIOReturnNotReady;
+        const UInt64 bytes = count * blockSize;
+        if (bytes / blockSize != count || bytes > kScratchBytes) return kIOReturnBadArgument;
+        if (!ensure(size_t(bytes))) return kIOReturnNoMemory;
+        IOLockLock(lk);
+        w->status = kIOReturnSuccess;
+        w->bytes = 0;
+        w->done = false;
+        IOLockUnlock(lk);
+        __atomic_store_n(&w->refs, 2, __ATOMIC_RELEASE);
+        IOStorageCompletion comp = {w, syncDone, nullptr};
+        IOStorageAttributes attr = {};
+        IOReturn r = dev->doAsyncReadWrite(md, block, count, &attr, &comp);
+        if (r != kIOReturnSuccess) {
+            __atomic_store_n(&w->refs, 1, __ATOMIC_RELEASE);
+            return r;
+        }
         uint64_t deadline = 0;
         clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
         IOLockLock(lk);
         while (!w->done &&
                IOLockSleepDeadline(lk, &w->done, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
         }
-        r = w->done ? w->status : kIOReturnTimeout;
-        if (w->done && r == kIOReturnSuccess && md->getBytesNoCopy()) {
-            memcpy(dst, md->getBytesNoCopy(), size_t(bytes));
-        }
+        const bool done = w->done;
+        r = done ? w->status : kIOReturnTimeout;
         IOLockUnlock(lk);
-        syncWaitRelease(w);
-    } else {
-        md->complete(kIODirectionIn);
-        md->release();
-        IOLockFree(lk);
-        IOFree(w, sizeof(SyncWait));
+        if (!done) {
+            // Timed out: orphan buffer/lock/SyncWait to the late completion callback.
+            SyncWait *orphan = w;
+            md = nullptr; w = nullptr; lk = nullptr; cap = 0;
+            syncWaitRelease(orphan);
+            return r;
+        }
+        __atomic_store_n(&w->refs, 1, __ATOMIC_RELEASE);
+        if (r == kIOReturnSuccess && outPtr) {
+            *outPtr = static_cast<const uint8_t *>(md->getBytesNoCopy());
+            if (!*outPtr) return kIOReturnNoMemory;
+        }
+        return r;
     }
-    return r;
+};
+
+uint32_t maxReadChunkBytes(IOService *dev) {
+    for (IORegistryEntry *e = dev; e; e = e->getParentEntry(gIOServicePlane)) {
+        if (e->metaCast("Sm8750UsbHostNub")) break;
+        if (OSNumber *n = OSDynamicCast(OSNumber, e->getProperty("IOMaximumByteCountRead"))) {
+            const uint64_t v = n->unsigned64BitValue();
+            if (v >= kApfsDefaultBlock && v < kScratchBytes) return uint32_t(v & ~(uint64_t(kApfsDefaultBlock - 1)));
+            if (v > 0 && v < kApfsDefaultBlock) return kApfsDefaultBlock;
+            break;
+        }
+    }
+    return kScratchBytes;
 }
 
 void readSerialString(IOService *dev, char *out, size_t cap) {
@@ -229,32 +284,44 @@ void readSerialString(IOService *dev, char *out, size_t cap) {
     }
 }
 
-bool readIdentity(IOBlockStorageDevice *dev, IOBufferMemoryDescriptor *scratch,
-                  IOLock *waitLock, DiskIdentity &out, const char **why) {
+bool readIdentity(IOBlockStorageDevice *dev, SyncBuf &syncBuf, DiskIdentity &out,
+                  const char **why, uint64_t *probeMsOut = nullptr) {
     out = {};
     UInt64 bs = 0, last = 0;
     bool present = false, changed = false;
     IOReturn mediaRc = kIOReturnNotReady, bsRc = kIOReturnNotReady, lastRc = kIOReturnNotReady;
+    static constexpr uint32_t kPollStepsMs[] = {5, 5, 10, 10, 15, 20, 25};
+    const uint64_t t0 = nowMs();
+    const uint64_t deadlineMs = t0 + kProbeTimeoutMs;
+    bool bsOk = false, lastOk = false;
     // IOBlockStorageServices initializes block size/capacity lazily on reportMediaState()
-    // (or shortly after UAS enumeration); poll up to 5 s for both boot and VBUS-cut wake.
-    for (int attempt = 0; attempt < 50; ++attempt) {
+    // (or shortly after UAS enumeration); poll adaptively (5 -> 25 ms) up to 5 s.
+    for (int attempt = 0;; ++attempt) {
         present = false;
         changed = false;
         mediaRc = dev->reportMediaState(&present, &changed);
-        bs = 0;
-        last = 0;
-        bsRc = dev->reportBlockSize(&bs);
-        lastRc = dev->reportMaxValidBlock(&last);
-        const bool bsOk = (bsRc == kIOReturnSuccess && bs >= 512 && bs <= 4096 && (bs & (bs - 1u)) == 0);
-        const bool lastOk = (lastRc == kIOReturnSuccess && last >= 64);
-        if (attempt == 0 || (bsOk && lastOk) || attempt == 49) {
-            note("media probe #%d: mediaRc=%#x present=%d changed=%d bsRc=%#x bs=%llu lastRc=%#x last=%llu",
-                 attempt, mediaRc, present, changed, bsRc, (unsigned long long)bs,
-                 lastRc, (unsigned long long)last);
+        if ((mediaRc == kIOReturnSuccess && present) || (attempt % 10 == 0)) {
+            bs = 0;
+            last = 0;
+            bsRc = dev->reportBlockSize(&bs);
+            lastRc = dev->reportMaxValidBlock(&last);
+            bsOk = (bsRc == kIOReturnSuccess && bs >= 512 && bs <= 4096 && (bs & (bs - 1u)) == 0);
+            lastOk = (lastRc == kIOReturnSuccess && last >= 64);
+        }
+        const uint64_t elapsed = nowMs() - t0;
+        const bool timedOut = nowMs() >= deadlineMs;
+        if (attempt == 0 || (bsOk && lastOk) || timedOut) {
+            note("media probe #%d (+%llu ms): mediaRc=%#x present=%d changed=%d bsRc=%#x bs=%llu lastRc=%#x last=%llu",
+                 attempt, (unsigned long long)elapsed, mediaRc, present, changed, bsRc,
+                 (unsigned long long)bs, lastRc, (unsigned long long)last);
         }
         if (bsOk && lastOk) break;
-        IOSleep(100);
+        if (timedOut) break;
+        const uint32_t stepIdx = attempt < int(sizeof(kPollStepsMs) / sizeof(kPollStepsMs[0]))
+            ? uint32_t(attempt) : uint32_t(sizeof(kPollStepsMs) / sizeof(kPollStepsMs[0]) - 1);
+        IOSleep(kPollStepsMs[stepIdx]);
     }
+    if (probeMsOut) *probeMsOut = nowMs() - t0;
     if (bsRc != kIOReturnSuccess || bs < 512 || bs > 4096 || (bs & (bs - 1u)) != 0) {
         if (why) *why = "invalid block size";
         return false;
@@ -269,10 +336,8 @@ bool readIdentity(IOBlockStorageDevice *dev, IOBufferMemoryDescriptor *scratch,
     copyStr(out.revision, sizeof(out.revision), dev->getRevisionString());
     readSerialString(dev, out.serial, sizeof(out.serial));
 
-    uint8_t *buf = static_cast<uint8_t *>(scratch->getBytesNoCopy());
-    if (!buf) { if (why) *why = "no scratch buffer"; return false; }
-
-    if (readBlocksSync(dev, scratch, bs, 1, 1, kProbeTimeoutMs, waitLock) != kIOReturnSuccess) {
+    const uint8_t *buf = nullptr;
+    if (syncBuf.read(dev, bs, 1, 1, kProbeTimeoutMs, &buf) != kIOReturnSuccess || !buf) {
         if (why) *why = "GPT header read failed";
         return false;
     }
@@ -287,43 +352,46 @@ bool readIdentity(IOBlockStorageDevice *dev, IOBufferMemoryDescriptor *scratch,
         if (why) *why = "GPT entries exceed scratch";
         return false;
     }
-    if (readBlocksSync(dev, scratch, bs, layout.entryLba, entBlocks, kProbeTimeoutMs, waitLock) != kIOReturnSuccess) {
+    if (syncBuf.read(dev, bs, layout.entryLba, entBlocks, kProbeTimeoutMs, &buf) != kIOReturnSuccess || !buf) {
         if (why) *why = "GPT entries read failed";
         return false;
     }
-    if (!parseGptEntries(layout, buf, kScratchBytes, uint32_t(bs), total, out)) {
+    if (!parseGptEntries(layout, buf, size_t(entBlocks * bs), uint32_t(bs), total, out)) {
         if (why) *why = "GPT entries invalid";
         return false;
     }
+    const uint32_t chunkBytes = maxReadChunkBytes(dev);
     out.apfsCount = 0;
     for (uint8_t i = 0; i < out.partCount; ++i) {
         if (!isApfsPartition(out.parts[i])) continue;
         if (out.apfsCount >= kMaxApfsContainers) { if (why) *why = "too many APFS containers"; return false; }
         const uint64_t baseLba = out.parts[i].firstLba;
         const uint64_t blk4k = kApfsDefaultBlock / bs;
-        if (readBlocksSync(dev, scratch, bs, baseLba, blk4k, kProbeTimeoutMs, waitLock) != kIOReturnSuccess) {
+        if (syncBuf.read(dev, bs, baseLba, blk4k, kProbeTimeoutMs, &buf) != kIOReturnSuccess || !buf) {
             if (why) *why = "APFS NXSB read failed";
             return false;
         }
         ApfsInfo info = {};
         uint32_t descBlocks = 0;
         uint64_t descBase = 0;
-        if (!parseApfsNxsb(buf, kScratchBytes, i, info, &descBlocks, &descBase)) {
+        if (!parseApfsNxsb(buf, size_t(blk4k * bs), i, info, &descBlocks, &descBase)) {
             if (why) *why = "APFS NXSB invalid";
             return false;
         }
         if (!(descBlocks & 0x80000000u) && descBlocks > 0 && descBlocks <= kApfsMaxDescScan) {
-            const uint64_t apfsBlksPerBuf = kScratchBytes / info.blockSize;
+            const uint64_t apfsBlksPerBuf = chunkBytes / info.blockSize;
             const uint64_t secPerApfs = info.blockSize / bs;
-            for (uint64_t off = 0; off < descBlocks; off += apfsBlksPerBuf) {
-                uint64_t n = descBlocks - off;
-                if (n > apfsBlksPerBuf) n = apfsBlksPerBuf;
-                const uint64_t lba = baseLba + (descBase + off) * secPerApfs;
-                if (lba + n * secPerApfs - 1 > out.parts[i].lastLba) break;
-                if (readBlocksSync(dev, scratch, bs, lba, n * secPerApfs, kProbeTimeoutMs, waitLock) != kIOReturnSuccess)
-                    break;
-                for (uint64_t k = 0; k < n; ++k)
-                    updateLatestApfs(info, buf + k * info.blockSize, info.blockSize);
+            if (apfsBlksPerBuf > 0) {
+                for (uint64_t off = 0; off < descBlocks; off += apfsBlksPerBuf) {
+                    uint64_t n = descBlocks - off;
+                    if (n > apfsBlksPerBuf) n = apfsBlksPerBuf;
+                    const uint64_t lba = baseLba + (descBase + off) * secPerApfs;
+                    if (lba + n * secPerApfs - 1 > out.parts[i].lastLba) break;
+                    if (syncBuf.read(dev, bs, lba, n * secPerApfs, kProbeTimeoutMs, &buf) != kIOReturnSuccess || !buf)
+                        break;
+                    for (uint64_t k = 0; k < n; ++k)
+                        updateLatestApfs(info, buf + k * info.blockSize, info.blockSize);
+                }
             }
         }
         out.apfs[out.apfsCount++] = info;
@@ -398,7 +466,7 @@ public:
     volatile uint32_t fStatLastPmState = 0;
     volatile int32_t fStatSleepSyncRc = 0x7fffffff;
     volatile uint32_t fStatPmLog = 0;
-    IOBufferMemoryDescriptor *fScratch = nullptr;
+    SyncBuf fSyncBuf = {};
     DiskIdentity *fSaved = nullptr;
     DiskIdentity *fCand = nullptr;
 
@@ -553,9 +621,12 @@ public:
         if (!self || !self->fLock || !self->fSlotLock) return;
         IOLockLock(self->fLock);
         const bool stop = self->fWorkerStop;
+        const ProxyStateMachine::State st = self->fPm.state;
         IOLockUnlock(self->fLock);
         if (stop) return;
-        self->publishStats();
+        if (st != ProxyStateMachine::State::Verifying && st != ProxyStateMachine::State::Suspended) {
+            self->publishStats();
+        }
         uint64_t dl = 0;
         clock_interval_to_deadline(500, kMillisecondScale, &dl);
         if (self->fStatsCall) thread_call_enter_delayed(self->fStatsCall, dl);
@@ -730,20 +801,19 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
         &ErhaiUsbDiskProxy::wakeCallFn, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     fStatsCall = thread_call_allocate_with_options(
         &ErhaiUsbDiskProxy::statsCallFn, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    fScratch = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionIn, kScratchBytes, 4096);
     fSaved = static_cast<DiskIdentity *>(IOMallocZero(sizeof(DiskIdentity)));
     fCand = static_cast<DiskIdentity *>(IOMallocZero(sizeof(DiskIdentity)));
     fQueue = static_cast<QueuedIo *>(IOMallocZero(kQueueCap * sizeof(QueuedIo)));
     fWraps = static_cast<WrapSlot *>(IOMallocZero(kWrapCap * sizeof(WrapSlot)));
     if (!fLock || !fSlotLock || !fProbeLock || !fWakeCall || !fStatsCall ||
-        !fScratch || !fSaved || !fCand || !fQueue || !fWraps) return false;
+        !fSyncBuf.ensure(kScratchBytes) || !fSaved || !fCand || !fQueue || !fWraps) return false;
     for (unsigned i = 0; i < kWrapCap; ++i) {
         fWraps[i].self = this;
         fWraps[i].next = fWrapFree;
         fWrapFree = &fWraps[i];
     }
     const char *why = "";
-    if (!readIdentity(dev, fScratch, fProbeLock, *fSaved, &why)) {
+    if (!readIdentity(dev, fSyncBuf, *fSaved, &why)) {
         note("initial backend rejected: %s", why);
         return false;
     }
@@ -860,7 +930,7 @@ void ErhaiUsbDiskProxy::free() {
     OSSafeReleaseNULL(fBackendOwner);
     OSSafeReleaseNULL(fPendingBackend);
     OSSafeReleaseNULL(fPendingOwner);
-    OSSafeReleaseNULL(fScratch);
+    fSyncBuf.release();
     if (fSaved) IOFree(fSaved, sizeof(DiskIdentity));
     if (fCand) IOFree(fCand, sizeof(DiskIdentity));
     if (fQueue) IOFree(fQueue, kQueueCap * sizeof(QueuedIo));
@@ -1269,7 +1339,7 @@ void ErhaiUsbDiskProxy::runSleepOff() {
     if (ok) {
         sm8750_usbhost_set_proxy_step(6);  // proxy readId call
         note("pre-sleep: doSynchronize ok; reading identity");
-        ok = readIdentity(dev, fScratch, fProbeLock, *fCand, &why);
+        ok = readIdentity(dev, fSyncBuf, *fCand, &why);
         if (ok) *fSaved = *fCand;
         else note("pre-sleep identity snapshot failed: %s", why);
     } else {
@@ -1332,12 +1402,15 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
     }
     IOLockUnlock(fLock);
 
+    const uint64_t verifyT0 = nowMs();
+    uint64_t probeMs = 0;
     const char *why = "";
-    const bool readOk = readIdentity(candDev, fScratch, fProbeLock, *fCand, &why);
+    const bool readOk = readIdentity(candDev, fSyncBuf, *fCand, &why, &probeMs);
     if (readOk) sm8750_usbhost_set_wake_step(29);
     const bool matched = readOk && matchesIdentity(*fSaved, *fCand, &why);
     if (matched) sm8750_usbhost_set_wake_step(30);
     else sm8750_usbhost_set_wake_step(31);
+    const uint64_t verifyMs = nowMs() - verifyT0;
 
     IOLockLock(fLock);
     fPm.finishVerify(matched);
@@ -1348,9 +1421,12 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
         IOLockWakeup(fLock, &fOnlineWait, true);
         IOLockUnlock(fLock);
         sm8750_usbhost_set_wake_step(32);
-        note("wake disk identity VERIFIED (rebind #%u, xid %llu); replaying queued I/O",
-             fPm.rebinds, (unsigned long long)fSaved->apfs[0].xid);
-        runReplay();
+        const uint64_t replayT0 = nowMs();
+        const uint32_t sent = runReplay();
+        note("wake disk identity VERIFIED (rebind #%u, xid %llu, probe %llu ms, verify %llu ms, replay %u in %llu ms)",
+             fPm.rebinds, (unsigned long long)fSaved->apfs[0].xid,
+             (unsigned long long)probeMs, (unsigned long long)verifyMs,
+             sent, (unsigned long long)(nowMs() - replayT0));
         sm8750_usbhost_set_wake_step(33);
         if (!parseFlagArg("erhai-usb-no-usb-pm")) {
             if (IOService *usbPmParent = findUsbPmParent(candDev)) {
@@ -1377,6 +1453,7 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
 
 uint32_t ErhaiUsbDiskProxy::runReplay(uint32_t maxItems) {
     uint32_t sent = 0;
+    bool wakeSpace = false;
     IOLockLock(fLock);
     for (;;) {
         IOSimpleLockLock(fSlotLock);
@@ -1389,12 +1466,12 @@ uint32_t ErhaiUsbDiskProxy::runReplay(uint32_t maxItems) {
             IOSimpleLockUnlock(fSlotLock);
             break;
         }
+        if (fPm.queued >= kQueueCap) wakeSpace = true;
         QueuedIo q = fQueue[fQHead];
         fQHead = (fQHead + 1) % kQueueCap;
         --fPm.queued;
         IOSimpleLockUnlock(fSlotLock);
         ++sent;
-        IOLockWakeup(fLock, &fQueueSpaceWait, true);
         const IOReturn r = dispatchDirectLocked(q.buffer, q.block, q.count, q.hasAttr ? &q.attr : nullptr, q.comp);
         if (r != kIOReturnSuccess) {
             __atomic_fetch_add(&fStatReplayErr, 1ULL, __ATOMIC_RELAXED);
@@ -1410,6 +1487,7 @@ uint32_t ErhaiUsbDiskProxy::runReplay(uint32_t maxItems) {
     const bool online = fPm.state == ProxyStateMachine::State::Online;
     const bool ack = online && fPmAckPending;
     if (ack) fPmAckPending = false;
+    if (wakeSpace) IOLockWakeup(fLock, &fQueueSpaceWait, true);
     if (online) IOLockWakeup(fLock, &fOnlineWait, true);
     IOLockUnlock(fLock);
     if (ack) acknowledgeSetPowerState();
