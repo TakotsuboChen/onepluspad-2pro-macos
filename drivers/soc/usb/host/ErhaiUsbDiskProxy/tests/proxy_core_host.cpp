@@ -142,14 +142,15 @@ int main() {
     assert(!pm.onUnexpectedDisconnect());
     assert(!pm.isReadyForVbusCut());
 
-    // WakeReadCache tests.
+    // WakeReadCache v2 tests (PinPool + SmallLruPool + WakeHotSet + coalescing).
     std::vector<CacheSlot> table(kCacheSlots);
+    std::vector<uint64_t> hotTable(kWakeHotCap);
     std::vector<uint8_t> pool(size_t(kCacheSlots) * kCachePageBytes, 0);
     auto slotPtr = [&](int32_t s) -> uint8_t * { return pool.data() + size_t(s) * kCachePageBytes; };
     WakeReadCacheMeta c;
-    c.attach(table.data());
+    c.attach(table.data(), hotTable.data(), true);
 
-    // Basic alignment & overlap checks.
+    // Basic alignment, warm validation & overlap checks.
     assert(isCacheableRange(512, 0, 8));
     assert(isCacheableRange(512, 1024, kCacheMaxReadSectors));
     assert(!isCacheableRange(512, 1, 8));
@@ -157,23 +158,36 @@ int main() {
     assert(!isCacheableRange(512, 0, 0));
     assert(!isCacheableRange(512, 0, kCacheMaxReadSectors + 8));
     assert(!isCacheableRange(4096, 0, 8));
+    assert(isValidWarmRange(512, 10000, 800, 32));
+    assert(!isValidWarmRange(512, 10000, 9992, 16));
+    assert(!isValidWarmRange(512, 10000, 801, 8));
+    assert(!isValidWarmRange(512, 10000, UINT64_MAX - 8, 16));
     assert(rangesOverlap(100, 8, 107, 1));
     assert(!rangesOverlap(100, 8, 108, 8));
     assert(rangesOverlap(100, 8, 99, 2));
     assert(rangesOverlap(UINT64_MAX - 2, 8, 10, 8));
 
-    // Fill 4 consecutive pages (LBA 800..831).
+    // Bulk non-hot Online read (> 64 KiB) is skipped by SmallLruPool.
     uint64_t ep = c.writeEpoch;
+    assert(c.beginFill(500, 256, ep) < 0 && c.bulkSkips == 1);
+    // Bulk wake-hot read (> 64 KiB) is admitted into PinPool.
+    c.markHotRange(500 * 8, 256);
+    int32_t sHotBulk = c.beginFill(500, 256, ep);
+    assert(sHotBulk >= 0 && WakeReadCacheMeta::isPinSlot(sHotBulk));
+    assert(c.finishFill(sHotBulk, 500, ep, true));
+    assert(c.pinValid == 1 && c.pinFills == 1);
+
+    // Fill 4 consecutive non-hot small pages (LBA 800..831) -> SmallLruPool.
     for (uint64_t i = 0; i < 4; ++i) {
-        int32_t s = c.beginFill(100 + i, ep);
-        assert(s >= 0);
+        int32_t s = c.beginFill(100 + i, 32, ep);
+        assert(s >= 0 && !WakeReadCacheMeta::isPinSlot(s));
         memset(slotPtr(s), int(0x10 + i), kCachePageBytes);
         assert(c.finishFill(s, 100 + i, ep, true));
     }
-    assert(c.validCount == 4 && c.fills == 4);
+    assert(c.lruValid == 4 && c.pinValid == 1);
 
     // Duplicate fill is skipped cleanly.
-    assert(c.beginFill(101, ep) < 0);
+    assert(c.beginFill(101, 8, ep) < 0);
 
     // Full multi-page lookup hits & pins; partial miss returns false without bumping validCount.
     int32_t slots[kCacheMaxReadPages] = {};
@@ -185,16 +199,50 @@ int main() {
     assert(table[slots[1]].pin == 0);
     assert(!c.lookupAll(800, 40, slots, nPages) && nPages == 0);
 
-    // Partial-sector write invalidates overlapping 4 KiB page only.
-    c.invalidateRange(810, 1);  // touches page 101 (808..815)
-    assert(c.validCount == 3 && c.invals == 1);
-    assert(!c.lookupAll(800, 32, slots, nPages));
-    assert(c.lookupAll(800, 8, slots, nPages) && nPages == 1);
-    c.unpinSlots(slots, nPages);
-    assert(c.lookupAll(816, 16, slots, nPages) && nPages == 2);
+    // Wake-hot immunity: 100k non-hot SmallLruPool fills must NEVER evict PinPool page 500.
+    for (uint64_t p = 10000; p < 110000; ++p) {
+        int32_t s = c.beginFill(p, 8, ep);
+        assert(s >= 0 && !WakeReadCacheMeta::isPinSlot(s));
+        assert(c.finishFill(s, p, ep, true));
+    }
+    assert(c.lookupAllPinOnly(500 * 8, 8));
+    assert(c.lookupAll(500 * 8, 8, slots, nPages) && nPages == 1 && WakeReadCacheMeta::isPinSlot(slots[0]));
     c.unpinSlots(slots, nPages);
 
+    // Write invalidates PinPool page 500, but WakeHotSet remembers it so next read refills PinPool.
+    c.invalidateRange(500 * 8 + 2, 1);
+    assert(!c.lookupAllPinOnly(500 * 8, 8));
+    assert(c.isHot(500));
+    ep = c.writeEpoch;
+    int32_t sRefill = c.beginFill(500, 256, ep);
+    assert(sRefill >= 0 && WakeReadCacheMeta::isPinSlot(sRefill));
+    assert(c.finishFill(sRefill, 500, ep, true));
+    assert(c.lookupAllPinOnly(500 * 8, 8));
+
+    // Coalescing hot pages into sorted ranges.
+    c.markHotRange(1000 * 8, 24);
+    c.markHotRange(1003 * 8, 8);
+    c.markHotRange(2000 * 8, 8);
+    std::vector<uint64_t> snap(kWakeHotMaxEntries);
+    uint32_t snapN = c.snapshotHotPages(snap.data(), kWakeHotMaxEntries);
+    std::vector<WakeHotRange> outR(kWakeHotMaxRanges);
+    uint32_t nR = coalesceHotPages(snap.data(), snapN, outR.data(), kWakeHotMaxRanges);
+    assert(nR >= 3);
+    bool saw1000 = false, saw2000 = false;
+    for (uint32_t i = 0; i < nR; ++i) {
+        if (outR[i].block == 1000 * 8 && outR[i].count == 32) saw1000 = true;
+        if (outR[i].block == 2000 * 8 && outR[i].count == 8) saw2000 = true;
+    }
+    assert(saw1000 && saw2000);
+    // Duplicate pages must coalesce cleanly without emitting duplicates.
+    uint64_t dupPages[5] = {50, 50, 51, 51, 52};
+    WakeHotRange dupOut[4] = {};
+    assert(coalesceHotPages(dupPages, 5, dupOut, 4) == 1);
+    assert(dupOut[0].block == 50 * 8 && dupOut[0].count == 24);
+
     // Concurrent write during pinned read marks InvalidatePending and frees on unpin.
+    int32_t sPinFill = c.beginFill(100, 8, ep, true);
+    assert(sPinFill >= 0 && c.finishFill(sPinFill, 100, ep, true));
     assert(c.lookupAll(800, 8, slots, nPages) && nPages == 1);
     assert(table[slots[0]].pin == 1);
     c.invalidateRange(800, 8);
@@ -204,7 +252,7 @@ int main() {
 
     // Concurrent write during Filling sets InvalidatePending and discards stale read.
     ep = c.writeEpoch;
-    int32_t sRace = c.beginFill(101, ep);
+    int32_t sRace = c.beginFill(101, 8, ep, true);
     assert(sRace >= 0);
     c.invalidateRange(808, 8);
     assert(table[sRace].state == CacheSlotState::InvalidatePending);
@@ -212,41 +260,35 @@ int main() {
     assert(table[sRace].state == CacheSlotState::Empty);
     assert(!c.lookupAll(808, 8, slots, nPages));
 
-    // Huge write (> half cache) invalidates everything cleanly.
+    // Huge write (> half pool) invalidates both pools cleanly.
     c.invalidateRange(0, uint64_t(kCacheSlots) * kCacheSectorsPerPage);
-    assert(c.validCount == 0);
+    assert(c.pinValid == 0 && c.lruValid == 0);
 
-    // 2-way LRU eviction & pin protection: find 3 distinct pages hashing to the same set.
+    // 4-way LRU eviction & pin protection in PinPool: find 5 distinct pages hashing to the same set.
     std::vector<uint64_t> col;
-    uint32_t targetSet = cacheHashPage(1);
-    for (uint64_t p = 1; col.size() < 3 && p < 1000000; ++p) {
-        if (cacheHashPage(p) == targetSet) col.push_back(p);
+    uint32_t targetSet = pinSetIndex(1);
+    for (uint64_t p = 1; col.size() < 5 && p < 1000000; ++p) {
+        if (pinSetIndex(p) == targetSet) col.push_back(p);
     }
-    assert(col.size() == 3);
+    assert(col.size() == 5);
     ep = c.writeEpoch;
-    for (int i = 0; i < 2; ++i) {
-        int32_t s = c.beginFill(col[i], ep);
-        assert(s >= 0);
-        assert(c.finishFill(s, col[i], ep, true));
+    for (int i = 0; i < 4; ++i) {
+        int32_t s = c.beginFill(col[i], 8, ep, true);
+        assert(s >= 0 && c.finishFill(s, col[i], ep, true));
     }
-    // Pin both ways: eviction must be skipped cleanly.
-    int32_t pinA[kCacheMaxReadPages] = {}, pinB[kCacheMaxReadPages] = {};
-    uint32_t nA = 0, nB = 0;
-    assert(c.lookupAll(col[0] * 8, 8, pinA, nA) && nA == 1);
-    assert(c.lookupAll(col[1] * 8, 8, pinB, nB) && nB == 1);
-    assert(c.beginFill(col[2], ep) < 0);
-    c.unpinSlots(pinA, nA);
-    c.unpinSlots(pinB, nB);
+    int32_t pSlots[4][kCacheMaxReadPages] = {};
+    uint32_t pN[4] = {};
+    for (int i = 0; i < 4; ++i) assert(c.lookupAll(col[i] * 8, 8, pSlots[i], pN[i]) && pN[i] == 1);
+    assert(c.beginFill(col[4], 8, ep, true) < 0);  // all 4 ways pinned
+    for (int i = 0; i < 4; ++i) c.unpinSlots(pSlots[i], pN[i]);
     // Touch col[0] so col[1] becomes LRU.
     assert(c.lookupAll(col[0] * 8, 8, slots, nPages));
     c.unpinSlots(slots, nPages);
-    int32_t sEvict = c.beginFill(col[2], ep);
-    assert(sEvict >= 0 && c.finishFill(sEvict, col[2], ep, true));
-    assert(c.lookupAll(col[0] * 8, 8, slots, nPages));
-    c.unpinSlots(slots, nPages);
-    assert(!c.lookupAll(col[1] * 8, 8, slots, nPages));
-    assert(c.lookupAll(col[2] * 8, 8, slots, nPages));
-    c.unpinSlots(slots, nPages);
+    int32_t sEvict = c.beginFill(col[4], 8, ep, true);
+    assert(sEvict >= 0 && c.finishFill(sEvict, col[4], ep, true));
+    assert(c.lookupAllPinOnly(col[0] * 8, 8));
+    assert(!c.lookupAllPinOnly(col[1] * 8, 8));
+    assert(c.lookupAllPinOnly(col[4] * 8, 8));
 
     // Wake op log & reset.
     c.beginWakeWindow();
