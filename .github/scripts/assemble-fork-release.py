@@ -268,7 +268,7 @@ def main():
         comps['utilities'] = hashlib.sha256(f"{comps.get('utilities', '')}+{erhai_commit}".encode()).hexdigest()
         manifest['erhaistatus_ext_commit'] = erhai_commit
     drvs = comps.setdefault('drivers', {})
-    for group in ('power', 'storage', 'usb'):
+    for group in ('power', 'storage', 'usb', 'sensors'):
         if group in dvers:
             drvs[group] = dvers[group]
     comps['installer'] = inst_mod['installer_version'](900, release_version=version)

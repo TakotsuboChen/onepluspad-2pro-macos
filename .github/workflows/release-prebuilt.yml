@@ -165,7 +165,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 15
     env:
-      ERHAISTATUS_EXT_COMMIT: c413b3fb2907e44ce908a06d306d1839172ea322
+      ERHAISTATUS_EXT_COMMIT: e8360936eb8beea42b224bc4536a08b0fe0d2c68
       SIGNER_URL: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-macos-universal.tar.gz
       SIGNER_SHA256: d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d
     steps:
@@ -173,7 +173,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: TakotsuboChen/ErhaiStatus-ext
-          ref: c413b3fb2907e44ce908a06d306d1839172ea322
+          ref: e8360936eb8beea42b224bc4536a08b0fe0d2c68
           path: erhaistatus-ext
       - name: Test, build, and sign ErhaiStatus-ext with Accessibility entitlement
         run: |
@@ -235,7 +235,7 @@ jobs:
       - name: Assemble and verify 7-asset release
         env:
           PRIVACY_DENY_REGEX: ${{ secrets.PRIVACY_DENY_REGEX }}
-          ERHAISTATUS_EXT_COMMIT: c413b3fb2907e44ce908a06d306d1839172ea322
+          ERHAISTATUS_EXT_COMMIT: e8360936eb8beea42b224bc4536a08b0fe0d2c68
         run: |
           python3 .github/scripts/assemble-fork-release.py \
             --upstream-tag "${{ inputs.upstream_tag }}" \
