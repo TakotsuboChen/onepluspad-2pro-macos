@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 外置 USB-C NVMe 使用指南
 
-本仓库是 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的扩展分支，当前提供外置 USB-C NVMe 原生启动与断电休眠。已有 `macos_esp` 和 `macos_nvram` 时保留内置 Android 数据；原厂新机首次安装需新建这两个引导分区并清空一次 Android 数据。
+本文档说明 [`onepluspad-2pro-macos-ext`](../README.md) 目前已实现的外置 USB-C NVMe 原生启动与断电休眠功能（本仓库定位为收录官方上游明确不支持或暂不纳入的社区扩展，外置启动只是其中一项）。已有 `macos_esp` 和 `macos_nvram` 时保留内置 Android 数据；原厂新机首次安装需新建这两个引导分区并清空一次 Android 数据。
 
-> **反馈说明**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动。本分支相关问题请提交到[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)，不要提到上游仓库。
+> **反馈说明**：上游已在 [`#1047`](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1047) 明确不收录外置启动。本分支相关问题及上游不收的功能提案请提交到[本仓库 Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues)，不要提到上游仓库。
 
 ---
 
@@ -23,7 +23,7 @@
 | **是否改动内置 Android 数据** | 全新安装需重分区并清空 | 已有 `macos_esp` 时完整保留；纯原厂新机首次切分 `macos_esp`/`macos_nvram` 会清空一次 Android 数据 |
 | **存储链路与速度** | 内置 UFS（顺序读约 4.35 GB/s） | USB 3.2 Gen 1（5 Gbps 限速，实测约 400–450 MB/s） |
 | **深度休眠（`s2idle`）** | 约 2% / 晚 | 睡眠自动切断 USB-C 5 V VBUS + 盘代理冻结/验 `xid` 续播；整夜 9h48m 掉电 `1%`（`62% -> 61%`，约 `0.10%/h`，DDR 驻留 `99.86%`） |
-| **OTA 在线更新** | `ErhaiStatus` → 启动菜单 → `installer.img` | **完全一致**，端点指向本仓库 Releases（仅跟踪正式版） |
+| **OTA 在线更新** | `ErhaiStatus` → 启动菜单 → `installer.img` | **完全一致**，端点指向本仓库 Releases（默认仅跟踪正式版，可在 `ErhaiStatus` 与启动菜单按需开启预发布更新） |
 | **首次图形化安装** | `installer.img` 触控向导 | 同构 `installer.img`：拔电脑线插 NVMe 硬盘盒后自动弹出 `外置 USB 安装` 主按钮（单测全过，空白盘原厂新机首测持续收集中） |
 
 ---
@@ -41,7 +41,7 @@
 
 ## 使用方式 A：与上游一致的图形化安装与 OTA 更新（推荐）
 
-本分支的 Release 与上游使用完全相同的 **7 个官方同构资产**（`erhai-prebuilt-{boot,host-tools,kernel,userland}.tar.zst`、`installer.img`、`prebuilt-manifest.json`、`PREBUILT-SHA256SUMS`），且更新源已切换至本仓库 Releases（仅识别纯净三段式正式版 `vMAJOR.MINOR.PATCH`，忽略 `prerelease`）。
+本分支的 Release 与上游使用完全相同的 **7 个官方同构资产**（`erhai-prebuilt-{boot,host-tools,kernel,userland}.tar.zst`、`installer.img`、`prebuilt-manifest.json`、`PREBUILT-SHA256SUMS`），且更新源已切换至本仓库 Releases（仅识别纯净三段式正式版 `vMAJOR.MINOR.PATCH`，默认忽略 `prerelease`，可在 `ErhaiStatus` 与启动菜单按需开启预发布更新）。
 
 ### 1. 日常 OTA 更新（体验与上游完全一致）
 
@@ -115,14 +115,14 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 
 ## 与上游的全部差异（薄补丁栈）
 
-本分支仅在上游正式版之上维护 4 块高度内聚的修改（**不改动 `kernel.macho`、GPU、显示、Wi-Fi、音频与桌面用户态**）：
+本分支目前在上游正式版之上维护以下改动（**不改动 `kernel.macho`、GPU、显示、Wi-Fi、音频**）：
 
 | 模块 | 主要文件 | 作用与上游状态 |
 | :--- | :--- | :--- |
 | **外置写盘与安装/OTA** | `image/system_disk.py`、`tools/installer/{layout,boot_slot,tablet}.py`、`boot/installer/ui/ui.c`、`tests/` | 安全写入 512 B 扇区外置 USB GPT 系统盘；支持 `external-macos` / `linux-external-macos` 布局、A/B 槽位与外置盘无损 OTA |
 | **只读 UFS 与空 Data 盘**（`storage`） | `Sm8750ExternalRoot.h`、`NativeUfs.cpp`、`RootLayout.h`、`NativeRamBlock.cpp` | 内置 LUN 0 无 `macos` 分区时保持 UFS 只读就绪（供 ADSP/Wi-Fi/蓝牙/传感器/`macos_nvram`），跳过空的易失 Data 盘 |
 | **VBUS 断电深睡与磁盘代理**（`usb` / `power`） | `Sm8750UsbHost`、`Sm8750XhciHost`、`ErhaiUsbDiskProxy`、`ErhaiPower` | `s2idle` 前同步刷盘、冻结并校验 `xid`，切断 USB-C 5 V VBUS；唤醒复电重枚举校验 `xid` 后零错回放在途/排队写入，含无界 drain 修复与 PM 延迟重挂 |
-| **分支分流与云端 CI** | `boards/erhai/status-profile.json5`、`tools/build-support/prebuilt.py`、`tools/installer/tablet.py`、`tools/installer-build`、`.github/workflows/` | 更新端点指向本仓库并仅跟踪正式版；每 4 小时跟进上游 `main` 新正式版并跑宿主单测；构建时将 CalVer `VERSION` 写入 `installer.img` |
+| **分支分流、预发布开关与云端 CI** | `boards/erhai/status-profile.json5`、`ErhaiStatus-ext`、`tools/build-support/prebuilt.py`、`tools/installer/tablet.py`、`tools/installer-build`、`.github/workflows/` | 更新端点指向本仓库，在 `ErhaiStatus-ext` 与启动菜单提供预发布更新开关；每 4 小时跟进上游 `main` 新正式版并跑宿主单测；构建时将 CalVer `VERSION` 写入 `installer.img` |
 
 （DWC3 5 Gbps Gen 1 限速已合入上游 `v1.2.0` 正式版。）
 
@@ -160,8 +160,8 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build \
 ## 分支拓扑与给上游提 PR（完全隔离）
 
 - **`main` / `dev`**：与上游 `yzddmr6/onepluspad-2pro-macos` 严格快进同步，**不包含任何自定义提交**。
-- **`ext`**：默认发布分支，仅叠加外置启动补丁栈与本仓库自动化配置。
-- **给上游提交非外置启动功能 PR**：永远从 **`origin/dev`** 切出干净分支，不要从 `ext` 切：
+- **`ext`**：默认发布分支，叠加本分支的各项扩展补丁与自动化配置。
+- **给上游提交通用修复 PR**：永远从 **`origin/dev`** 切出干净分支，不要从 `ext` 切：
 
 ```bash
 git fetch origin

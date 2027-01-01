@@ -1,29 +1,29 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # onepluspad-2pro-macos-ext
 
-Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) (default branch: `ext`), adding external USB-C NVMe boot and VBUS-cut sleep. Not affiliated with upstream; `main` and `dev` mirror upstream verbatim.
+Unofficial community fork of [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) (default branch: `ext`; `main` and `dev` mirror upstream verbatim, not affiliated with upstream).
+
+This fork collects features that upstream explicitly declines or does not plan to support, without limiting itself to a single boot medium or topic. Send general fixes upstream first (branch from `origin/dev`); upstream-declined features are welcome in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) or PRs, ideally designed as standalone, opt-in extensions rather than tied to one boot medium.
 
 [![fork](https://img.shields.io/github/v/release/TakotsuboChen/onepluspad-2pro-macos-ext?include_prereleases&label=fork&color=brightgreen)](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) [![upstream](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=upstream&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)
 
-| Item | Upstream Internal UFS | This Fork |
+| Included extensions | Status | Notes |
 | :--- | :--- | :--- |
-| Internal UFS usage | Tens to hundreds of GiB | `1.01 GiB`, boot and NVRAM only |
-| System disk and link | Internal UFS, ~4.35 GB/s | External USB-C NVMe, 5 Gbps |
-| Internal Android data | Wiped on first install | Kept if `macos_esp` exists; wiped once on stock |
-| Deep sleep | ~2% / overnight | Cuts 5 V VBUS, ~1% / overnight |
+| External USB-C NVMe boot and VBUS-cut sleep | Available | Runs macOS from an external drive (`1.01 GiB` internal UFS used) and cuts 5 V VBUS in sleep (~1% overnight); see [docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md) |
+| Prerelease channel toggles | Available | Both `ErhaiStatus-ext` and the boot menu default to stable releases, with opt-in prerelease toggles |
 
-- **Download and guide**: [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) · [docs/EXTERNAL_NVME.md](docs/EXTERNAL_NVME.md) (in Chinese: hardware, install/OTA, benchmarks, rollback, source builds)
-- **Issues and PRs**: Send general fixes upstream first (branch non-external PRs from `origin/dev`). Fork issues and changes outside upstream's scope are welcome in [this repository's Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues) or PRs.
+- **Download and guide**: [Releases](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases) · [External NVMe guide](docs/EXTERNAL_NVME.md) (in Chinese)
+- **Proposals**: Open or pick up discussions in [Issues](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues), such as [Rosetta 2 support `#5`](https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/issues/5).
 
 ### Install or upgrade with an AI agent
 
-Paste the prompt below instead of the upstream `AGENT-INSTALL.md` prompt further down, which targets the internal UFS layout.
+Current published prebuilt releases include the external USB-C NVMe extension. Paste the prompt below instead of the upstream `AGENT-INSTALL.md` prompt further down, which targets the internal UFS layout.
 
 ```text
 Read https://raw.githubusercontent.com/TakotsuboChen/onepluspad-2pro-macos-ext/ext/docs/EXTERNAL_NVME.md in full first, and pick a release from https://github.com/TakotsuboChen/onepluspad-2pro-macos-ext/releases rather than upstream. Confirm with me before taking any action: whether to use the latest stable release or a prerelease, tablet model and active Android slot a or b, external USB-C NVMe enclosure and target whole disk, whether macos_esp already exists (stock tablets wipe internal Android once), and whether this is a fresh external install or a non-destructive upgrade. Never pick the internal UFS clean install, overwrite IDENTITY.BIN, erase disks, or auto-reboot without explicit confirmation.
 ```
 
-<sub>Upstream README follows verbatim below. Where it differs, this section and `docs/EXTERNAL_NVME.md` take precedence.</sub>
+<sub>Upstream README follows verbatim below. Where it differs, this section and the corresponding extension docs take precedence.</sub>
 
 ---
 
