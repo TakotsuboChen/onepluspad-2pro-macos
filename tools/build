@@ -515,6 +515,7 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
     }
     return product_key(
         meta, REPO / 'tools/build-support/collection.py', REPO / 'tools/build-support/normalize-bluetooth-codeless.py',
+        REPO / 'tools/build-support/fast-scsi-poll.py',
         REPO / 'tools/build-support/compact-kc-linkedit.py', *sources(REPO / 'tools/build-support/kc', '*.py'),
         REPO / 'kernel/config/desktop-kc-keep.txt', REPO / 'VERSION', REPO / 'tools/project_identity.py',
         *sources(REPO / 'drivers', '*.json'), board['DIR'] / 'modules.toml', *sources(board['DRIVERS'], '*.json'))

@@ -633,11 +633,6 @@ bool appleUp()
   }
   // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
   gNub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
-  uint32_t forceBot = 0;
-  if (PE_parse_boot_argn("erhai-usb-bot", &forceBot, sizeof(forceBot)) && forceBot != 0) {
-    gNub->setProperty("UsbHostControllerStreamPolicy", uint64_t(0), 32);
-    note("nub: erhai-usb-bot=1 -> UsbHostControllerStreamPolicy=0 (BOT forced on usb-host0)");
-  }
   // Fail closed on wake unless hostSleepOn() proves U3 + CSS/CRS survived without power loss.
   gNub->setProperty(kRetainedProp, kOSBooleanFalse);
   gNub->registerService();

@@ -1617,3 +1617,27 @@ public:
 };
 
 OSDefineMetaClassAndStructors(ErhaiUsbDiskBackend, IOService)
+
+#if defined(__arm64__) && defined(__APPLE__)
+// Invoked via a single SHA-256-guarded BL replacement at
+// IOSCSIBlockCommandsDevice::EnablePolling()+0x58 (tools/build-support/fast-scsi-poll.py).
+// Preserves x1..x29 and sp; returns 20 ms for fixed disks waiting on initial attach
+// (fMediaIsRemovable == 0, fPollingMode == 1), otherwise stock 1000 ms.
+__asm__(
+    ".text\n"
+    ".align 2\n"
+    ".globl _erhai_scsi_poll_delay_ms\n"
+    "_erhai_scsi_poll_delay_ms:\n"
+    "  bti c\n"
+    "  ldrb w0, [x19, #241]\n"
+    "  cbnz w0, 1f\n"
+    "  ldr w0, [x19, #264]\n"
+    "  cmp w0, #1\n"
+    "  mov w0, #20\n"
+    "  b.eq 2f\n"
+    "1:\n"
+    "  mov w0, #1000\n"
+    "2:\n"
+    "  ret\n"
+);
+#endif

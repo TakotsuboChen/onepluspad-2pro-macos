@@ -1160,6 +1160,11 @@ paths = ["tests/tools/test_xnu_tree.py", "tools/xnu-tree"]
 run = "python3 tests/tools/test_xnu_tree.py"
 
 [[test]]
+name = "fast-scsi-poll"
+paths = ["tools/build-support/fast-scsi-poll.py", "tests/build/test_fast_scsi_poll.py"]
+run = "python3 -m unittest tests/build/test_fast_scsi_poll.py"
+
+[[test]]
 name = "desktop-collection-pins"
 paths = ["pins/apple.lock.toml", "pins/kernel-build.lock.toml", "drivers/soc/wifi/abi/", "drivers/soc/usb/host/data/usb-xhci/",
          "tests/build/test_desktop_collection.py"]
