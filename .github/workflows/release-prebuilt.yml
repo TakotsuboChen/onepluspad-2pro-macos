@@ -134,7 +134,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Compile 6 modified kexts inside erhai-macos-build (no macos-26, no KDK)
+      - name: Compile 7 modified kexts inside erhai-macos-build (no macos-26, no KDK)
         env:
           GH_TOKEN: ${{ github.token }}
           CONTAINER: ${{ needs.plan.outputs.container }}

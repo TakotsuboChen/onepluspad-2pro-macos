@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile the fork's 6 modified native kexts purely on Linux inside erhai-macos-build (no macos-26, no KDK).
+"""Compile the fork's 7 modified native kexts purely on Linux inside erhai-macos-build (no macos-26, no KDK).
 
 All inputs are 100% public open-source repositories pinned by commit/SHA-256:
   - apple-oss-distributions/xnu (pinned by pins/kernel.lock.toml, patched via tools/xnu-tree)
@@ -589,6 +589,18 @@ def main():
                  ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
                  host / 'ErhaiUsbDiskProxy/ErhaiUsbDiskProxy.json', inc, feat, exp, xnu, work)
     shutil.copyfile(host / 'Sm8750UsbHostStackA2.json', out / 'native-kexts/Sm8750UsbHostStackA2.json')
+
+    # 7. Sm8750Sensors
+    sensors = DRIVERS / 'soc/sensors'
+    run([sys.executable, sensors / 'board-header.py', BOARD_TOML, inc / 'ErhaiSensorsBoard.h'])
+    compile_kext(out, 'native-kexts', 'Sm8750Sensors',
+                 [sensors / 'Sm8750Sensors/Sm8750Sensors.cpp',
+                  *sorted((sensors / 'Sm8750Sensors').glob('*.c')),
+                  sensors / 'Sm8750Rotate/AutoStream.c',
+                  DRIVERS / 'common/fat/FatVolume.c'],
+                 [sensors / 'Sm8750Sensors', sensors / 'Sm8750Rotate', inc],
+                 ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+                 sensors / 'Sm8750Sensors.json', inc, feat, exp, xnu, work)
 
     report = {'clang': clang_ver, 'files': {}}
     for p in sorted(out.rglob('*')):

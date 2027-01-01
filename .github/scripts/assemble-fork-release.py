@@ -50,6 +50,8 @@ def replace_kernel_kexts(upstream_zst, fork_kexts, out_zst):
         'native-kexts/ErhaiUsbDiskProxy/',
         'native-kexts/ErhaiUsbDiskProxy.json',
         'native-kexts/Sm8750UsbHostStackA2.json',
+        'native-kexts/Sm8750Sensors/',
+        'native-kexts/Sm8750Sensors.json',
     )
     with tempfile.TemporaryDirectory(prefix='.repack-kernel-') as tmp:
         tdir = Path(tmp)
