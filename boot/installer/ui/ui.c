@@ -44,7 +44,7 @@ enum {
     S_STARTING, S_INSTALLING, S_MOVING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_CHANGE_SOURCE, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_CHARGER, S_DONE, S_MOVED, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_INCLUDE_PRE, S_PRERELEASE_NOTE,
+    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_UNMARKED_B, S_SLOT_B, S_CHECK_UPDATE, S_INCLUDE_PRE, S_PRERELEASE_NOTE,
     S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR,
     S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_POWERING_OFF, S_HOST_BUSY_TITLE,
     S_HOST_BUSY_NOTE, S_FILLING, S_PRESS_POWER, S_COUNT
@@ -167,6 +167,10 @@ static const char *const STR[S_COUNT][2] = {
                      "fastboot --set-active=a\nfastboot reboot",
                      "Slot A could not be marked as started successfully. The tablet starts as usual; if it later stops "
                      "in fastboot, run on a computer:\nfastboot --set-active=a\nfastboot reboot" },
+    [S_UNMARKED_B] = { "没能把 B 槽标记为“启动成功”。平板照常启动；以后如果停在 fastboot，在电脑上运行：\n"
+                       "fastboot --set-active=b\nfastboot reboot",
+                       "Slot B could not be marked as started successfully. The tablet starts as usual; if it later stops "
+                       "in fastboot, run on a computer:\nfastboot --set-active=b\nfastboot reboot" },
     [S_SLOT_B] = { "Android 在 B 槽，要由引导程序切换。重启后平板停在 fastboot，在电脑上运行：\n"
                    "fastboot --set-active=b\nfastboot reboot",
                    "Android is in slot B, which only the bootloader can switch to. The tablet restarts into fastboot; "
@@ -1650,8 +1654,9 @@ static void build_done(const cJSON *m)
     }
     const char *note = jstr(m, "note");
     int slot_b = note && !strcmp(note, "slot-b");
+    int unmarked_b = note && !strcmp(note, "unmarked-b");
     if (note) {
-        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : S_UNMARKED), F44, C_AMBER, 2400);
+        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : unmarked_b ? S_UNMARKED_B : S_UNMARKED), F44, C_AMBER, 2400);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     }
     box(col, 0, 0, 1, 60, -1, -1, 0, 0);

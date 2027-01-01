@@ -262,9 +262,15 @@ class Server(tablet.Events):
                 return False
             if found == self.probe.external_usb_disk and ext_macos == self.probe.external_macos:
                 return False
+            prev_usb, prev_macos = self.probe.external_usb_disk, self.probe.external_macos
             self.probe.external_usb_disk = found
             self.probe.external_macos = ext_macos
-            self.send(self.welcome())
+            try:
+                self.send(self.welcome())
+            except Exception:
+                self.probe.external_usb_disk = prev_usb
+                self.probe.external_macos = prev_macos
+                raise
             return True
         finally:
             self.turn.release()
@@ -686,8 +692,10 @@ class Server(tablet.Events):
         self.flush_log()
         if self.mode == 'restore-android' and self.installer.android == 'b':
             note = 'slot-b'
+        elif self.installer.boot_unmarked:
+            note = 'unmarked-b' if getattr(self.installer, 'slot', 'a') == 'b' else 'unmarked'
         else:
-            note = 'unmarked' if self.installer.boot_unmarked else None
+            note = None
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
         self.send(dict(screen='done', mode=self.mode,
                        reboot_in=0 if note else REBOOT_SECONDS,

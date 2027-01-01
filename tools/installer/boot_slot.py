@@ -34,11 +34,11 @@ Entry = namedtuple('Entry', 'kind guid first last attributes name')
 SLOT = 48 + 6
 MARKED = 0x7F
 ACTIVE = 1 << 50
-WARNING = '''WARNING boot_a is not marked as started successfully: {}.
-The installation is complete and the tablet starts as usual, but without the mark the bootloader starts slot A only 7 times.
-If the tablet later stops in fastboot, run: fastboot --set-active=a && fastboot reboot
-没能把 boot_a 标记为“启动成功”。安装已完成，平板照常启动，但没有这个标记时引导程序只启动 A 槽 7 次。
-以后如果停在 fastboot，运行：fastboot --set-active=a && fastboot reboot'''
+WARNING = '''WARNING {part} is not marked as started successfully: {error}.
+The installation is complete and the tablet starts as usual, but without the mark the bootloader starts slot {label} only 7 times.
+If the tablet later stops in fastboot, run: fastboot --set-active={slot} && fastboot reboot
+没能把 {part} 标记为“启动成功”。安装已完成，平板照常启动，但没有这个标记时引导程序只启动 {label} 槽 7 次。
+以后如果停在 fastboot，运行：fastboot --set-active={slot} && fastboot reboot'''
 DAMAGED = ('Do not restart or power off the tablet: {}. The other copy of the partition table is complete. Report this in an '
            'issue. 不要重启或关机：分区表有一份没能恢复，另一份完整，请提 Issue。')
 
@@ -237,7 +237,8 @@ def main(shell, esp_device, part_name='boot_a'):
         hold.write_text(DAMAGED.format(error))
         sys.exit(hold.read_text())
     except Exception as error:
-        print(WARNING.format(error))
+        slot = 'b' if part_name == 'boot_b' else 'a'
+        print(WARNING.format(part=part_name, label=slot.upper(), slot=slot, error=error))
 
 
 if __name__ == '__main__':

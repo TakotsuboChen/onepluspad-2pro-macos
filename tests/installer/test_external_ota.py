@@ -730,6 +730,52 @@ class ExternalOtaTests(unittest.TestCase):
         self.assertEqual(screen['screen'], 'layouts')
         self.assertIn('android-macos', [opt['id'] for opt in screen['options']])
 
+    def test_refresh_external_usb_reverts_on_welcome_error(self):
+        srv = setup_server.Server(lambda _line: None, release={'version': '27.1.4'})
+        probe = mock.Mock(path=Path('/nonexistent'), existing='external-macos',
+                          external_usb_disk=None, external_macos=None)
+        srv.probe = probe
+        srv.history = [{'screen': 'welcome'}]
+        srv.welcome = mock.Mock(side_effect=ValueError('boom'))
+        disk = {'device': '/dev/sdg', 'size': 256 * 1024**3, 'sector': 512, 'guid': 'G'}
+        ext = {'disk': '/dev/sdg', 'device': '/dev/sdg2', 'offset': 4096, 'size': 200 * 1024**3, 'sector': 512}
+        with mock.patch.object(setup_server.tablet, 'find_external_usb_disk', return_value=disk), \
+             mock.patch.object(setup_server.tablet, 'find_external_macos', return_value=ext), \
+             mock.patch.object(setup_server.Path, 'exists', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'boom'):
+                srv.refresh_external_usb()
+        self.assertIsNone(probe.external_usb_disk)
+        self.assertIsNone(probe.external_macos)
+
+    def test_slot_b_unmarked_warning_and_note(self):
+        out = boot_slot.WARNING.format(part='boot_b', label='B', slot='b', error='simulated')
+        self.assertIn('boot_b', out)
+        self.assertIn('--set-active=b', out)
+        self.assertIn('B 槽', out)
+        self.assertNotIn('--set-active=a', out)
+        sent = []
+        srv = setup_server.Server(lambda line: sent.append(json.loads(line)), release={'version': '27.1.4'})
+        srv.mode = 'update'
+        srv.options = {}
+        srv.layout = 'android-macos'
+        srv.sizes = {}
+        srv.region = 'zh_CN'
+        srv.account = None
+        srv.target_release = None
+        srv.allow_relays = False
+        srv.source = 'github'
+        srv.log = io.StringIO()
+        srv.progress = mock.Mock()
+        srv.new_progress = lambda: srv.progress
+        srv.show_progress = mock.Mock()
+        srv.flush_log = mock.Mock()
+        srv.reserved = lambda _layout: []
+        fake_inst = mock.Mock(slot='b', boot_unmarked=True, args=mock.Mock(layout='android-macos'))
+        srv.make = lambda _mode, **_kw: fake_inst
+        srv.run()
+        self.assertEqual(sent[-1]['note'], 'unmarked-b')
+        self.assertEqual(sent[-1]['reboot_in'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()
