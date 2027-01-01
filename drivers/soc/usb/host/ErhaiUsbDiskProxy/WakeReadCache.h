@@ -6,9 +6,9 @@
 //   - PinPool (64 MiB, 16384 x 4 KiB, 4-way): strictly reserved for wake-hot pages
 //     (any page ever touched during a wake window or loaded via root-only WakePinWarm).
 //     Normal Online reads can NEVER evict PinPool slots.
-//   - SmallLruPool (64 MiB, 16384 x 4 KiB, 4-way): caches non-hot Online reads
+//   - SmallLruPool (512 MiB, 131072 x 4 KiB, 4-way): caches non-hot Online reads
 //     <= 64 KiB so sequential bulk streams (Spotlight, dyld, media) do not thrash
-//     small metadata pages before W1.
+//     small metadata pages before W1 or across wakes.
 //   - WakeHotSet (65536 open-addressed slots, max 32768 unique pages): remembers
 //     every wake-hot pageIdx even across write invalidations so the next read refills
 //     it directly back into PinPool.
@@ -35,14 +35,14 @@ constexpr uint32_t kCacheMaxReadSectors = kCacheMaxReadPages * kCacheSectorsPerP
 constexpr uint32_t kSmallLruMaxSectors = 128u;             // 64 KiB max non-hot Online fill
 constexpr uint32_t kCacheChunkPages = 256u;                // 1 MiB per allocation chunk
 constexpr uint32_t kPinNumChunks = 64u;                    // 64 MiB PinPool
-constexpr uint32_t kLruNumChunks = 64u;                    // 64 MiB SmallLruPool
-constexpr uint32_t kCacheNumChunks = kPinNumChunks + kLruNumChunks;  // 128 MiB total
+constexpr uint32_t kLruNumChunks = 512u;                   // 512 MiB SmallLruPool
+constexpr uint32_t kCacheNumChunks = kPinNumChunks + kLruNumChunks;  // 576 MiB total
 constexpr uint32_t kPinSlots = kCacheChunkPages * kPinNumChunks;     // 16384
-constexpr uint32_t kLruSlots = kCacheChunkPages * kLruNumChunks;     // 16384
-constexpr uint32_t kCacheSlots = kPinSlots + kLruSlots;              // 32768
+constexpr uint32_t kLruSlots = kCacheChunkPages * kLruNumChunks;     // 131072
+constexpr uint32_t kCacheSlots = kPinSlots + kLruSlots;              // 147456
 constexpr uint32_t kCacheWays = 4u;
 constexpr uint32_t kPinSets = kPinSlots / kCacheWays;      // 4096
-constexpr uint32_t kLruSets = kLruSlots / kCacheWays;      // 4096
+constexpr uint32_t kLruSets = kLruSlots / kCacheWays;      // 32768
 constexpr uint32_t kWakeHotCap = 65536u;                   // 512 KiB open-addressed hash set
 constexpr uint32_t kWakeHotMaxEntries = 32768u;            // <= 50% load factor
 constexpr uint32_t kWakeHotMaxRanges = 4096u;              // <= 64 KiB serialized property
@@ -206,6 +206,8 @@ public:
     uint64_t wakeHitBytes = 0;
     uint64_t warmQueued = 0;
     uint64_t warmDone = 0;
+    uint64_t preRefills = 0;
+    uint64_t preRefillPages = 0;
 
     WakeOpRec wakeLog[kWakeLogCap] = {};
     uint32_t wakeLogCount = 0;
@@ -287,6 +289,26 @@ public:
         uint32_t n = 0;
         for (uint32_t i = 0; i < kWakeHotCap && n < maxOut; ++i) {
             if (hotSet[i] != kWakeHotEmpty) out[n++] = hotSet[i];
+        }
+        return n;
+    }
+
+    bool hasValidPinPage(uint64_t pageIdx) const {
+        if (!slots) return false;
+        const uint32_t pBase = pinSetIndex(pageIdx) * kCacheWays;
+        for (uint32_t w = 0; w < kCacheWays; ++w) {
+            const CacheSlot &s = slots[pBase + w];
+            if (s.state == CacheSlotState::Valid && s.pageIdx == pageIdx) return true;
+        }
+        return false;
+    }
+
+    uint32_t snapshotMissingHotPages(uint64_t *out, uint32_t maxOut) const {
+        if (!hotSet || !slots || !out || maxOut == 0) return 0;
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < kWakeHotCap && n < maxOut; ++i) {
+            const uint64_t p = hotSet[i];
+            if (p != kWakeHotEmpty && !hasValidPinPage(p)) out[n++] = p;
         }
         return n;
     }

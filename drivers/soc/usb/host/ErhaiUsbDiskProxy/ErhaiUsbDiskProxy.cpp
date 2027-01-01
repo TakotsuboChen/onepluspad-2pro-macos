@@ -525,6 +525,64 @@ public:
         if (self->fWakeCall) thread_call_enter(self->fWakeCall);
     }
 
+    void refillMissingHotPages(IOBlockStorageDevice *dev) {
+        if (!fCacheReady || !fCacheLock || !fHotSet || !dev || !fSaved || fSaved->blockSize != 512u) return;
+        IOSimpleLockLock(fCacheLock);
+        const uint32_t hCount = fCache.hotCount;
+        IOSimpleLockUnlock(fCacheLock);
+        if (hCount == 0) return;
+        uint64_t *pages = static_cast<uint64_t *>(IOMallocZero(size_t(kWakeHotMaxEntries) * sizeof(uint64_t)));
+        WakeHotRange *ranges = static_cast<WakeHotRange *>(IOMallocZero(size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange)));
+        if (!pages || !ranges) {
+            if (pages) IOFree(pages, size_t(kWakeHotMaxEntries) * sizeof(uint64_t));
+            if (ranges) IOFree(ranges, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange));
+            return;
+        }
+        IOSimpleLockLock(fCacheLock);
+        const uint32_t missN = fCache.snapshotMissingHotPages(pages, kWakeHotMaxEntries);
+        IOSimpleLockUnlock(fCacheLock);
+        const uint32_t nRanges = coalesceHotPages(pages, missN, ranges, kWakeHotMaxRanges);
+        if (nRanges > 0) {
+            const uint64_t t0 = nowMs();
+            uint64_t dl = 0;
+            clock_interval_to_deadline(150, kMillisecondScale, &dl);
+            uint32_t doneRanges = 0, donePages = 0;
+            for (uint32_t i = 0; i < nRanges && i < 128u && mach_absolute_time() < dl; ++i) {
+                const WakeHotRange &r = ranges[i];
+                if (!isValidWarmRange(fSaved->blockSize, fSaved->totalBlocks, r.block, r.count)) continue;
+                IOSimpleLockLock(fCacheLock);
+                const uint64_t startEp = fCache.writeEpoch;
+                IOSimpleLockUnlock(fCacheLock);
+                const uint8_t *ptr = nullptr;
+                if (fSyncBuf.read(dev, 512u, r.block, r.count, 100, &ptr) != kIOReturnSuccess || !ptr) break;
+                const uint32_t rPages = r.count / kCacheSectorsPerPage;
+                const uint64_t firstPage = r.block / kCacheSectorsPerPage;
+                for (uint32_t j = 0; j < rPages; ++j) {
+                    const uint64_t p = firstPage + j;
+                    IOSimpleLockLock(fCacheLock);
+                    const bool stale = (fCache.writeEpoch != startEp);
+                    const int32_t slot = stale ? -1 : fCache.beginFill(p, r.count, startEp, true);
+                    IOSimpleLockUnlock(fCacheLock);
+                    if (stale) break;
+                    if (slot < 0) continue;
+                    memcpy(cacheSlotPtr(uint32_t(slot)), ptr + size_t(j) * kCachePageBytes, kCachePageBytes);
+                    IOSimpleLockLock(fCacheLock);
+                    if (fCache.finishFill(slot, p, startEp, true)) ++donePages;
+                    IOSimpleLockUnlock(fCacheLock);
+                }
+                ++doneRanges;
+            }
+            IOSimpleLockLock(fCacheLock);
+            fCache.preRefills += doneRanges;
+            fCache.preRefillPages += donePages;
+            IOSimpleLockUnlock(fCacheLock);
+            note("pre-sleep hot-refill: %u/%u range(s) (%u/%u pages) in %llu ms",
+                 doneRanges, nRanges, donePages, missN, (unsigned long long)(nowMs() - t0));
+        }
+        IOFree(pages, size_t(kWakeHotMaxEntries) * sizeof(uint64_t));
+        IOFree(ranges, size_t(kWakeHotMaxRanges) * sizeof(WakeHotRange));
+    }
+
     void publishWakeHotRanges() {
         if (!fCacheReady || !fCacheLock || !fHotSet) return;
         IOSimpleLockLock(fCacheLock);
@@ -673,7 +731,7 @@ public:
         IOLockUnlock(fLock);
         const uint32_t tickPeak = __atomic_exchange_n(&fStatTickPeak, inf, __ATOMIC_RELAXED);
 
-        OSDictionary *d = OSDictionary::withCapacity(48);
+        OSDictionary *d = OSDictionary::withCapacity(52);
         if (!d) return;
         putNum64(d, "tick", __atomic_fetch_add(&fStatTicks, 1ULL, __ATOMIC_RELAXED) + 1);
         putNum64(d, "state", st);
@@ -739,6 +797,7 @@ public:
             const uint64_t cProm = fCache.promoted, cMisses = fCache.misses;
             const uint64_t cHitBytes = fCache.wakeHitBytes, cWrites = fCache.wakeWrites, cUnc = fCache.wakeUncached;
             const uint64_t cWarmQ = fCache.warmQueued, cWarmD = fCache.warmDone;
+            const uint64_t cRefR = fCache.preRefills, cRefP = fCache.preRefillPages;
             IOSimpleLockUnlock(fCacheLock);
             putNum64(d, "cacheReady", fCacheReady ? 1 : 0);
             putNum64(d, "pinValid", cPinVal);
@@ -760,6 +819,8 @@ public:
             putNum64(d, "cacheUncached", cUnc);
             putNum64(d, "warmQueued", cWarmQ);
             putNum64(d, "warmDone", cWarmD);
+            putNum64(d, "preRefills", cRefR);
+            putNum64(d, "preRefillPages", cRefP);
         }
         setProperty("ProxyStats", d);
         d->release();
@@ -1004,7 +1065,7 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
                 fCache.attach(fCacheSlots, fHotSet, lruOk);
                 fCacheReady = true;
                 fCacheLruReady = lruOk;
-                note("wake-cache v2: pin=%u MiB lru=%u MiB (4-way)",
+                note("wake-cache v3: pin=%u MiB lru=%u MiB (4-way)",
                      (kPinSlots * kCachePageBytes) >> 20, lruOk ? ((kLruSlots * kCachePageBytes) >> 20) : 0u);
             } else {
                 for (uint32_t i = 0; i < kCacheNumChunks; ++i) {
@@ -1662,8 +1723,12 @@ void ErhaiUsbDiskProxy::runSleepOff() {
         sm8750_usbhost_set_proxy_step(6);  // proxy readId call
         note("pre-sleep: doSynchronize ok; reading identity");
         ok = readIdentity(dev, fSyncBuf, *fCand, &why);
-        if (ok) *fSaved = *fCand;
-        else note("pre-sleep identity snapshot failed: %s", why);
+        if (ok) {
+            *fSaved = *fCand;
+            refillMissingHotPages(dev);
+        } else {
+            note("pre-sleep identity snapshot failed: %s", why);
+        }
     } else {
         note("pre-sleep SYNCHRONIZE CACHE failed (%#x); VBUS cut refused", syncRc);
     }

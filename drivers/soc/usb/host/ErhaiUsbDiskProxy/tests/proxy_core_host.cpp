@@ -142,11 +142,10 @@ int main() {
     assert(!pm.onUnexpectedDisconnect());
     assert(!pm.isReadyForVbusCut());
 
-    // WakeReadCache v2 tests (PinPool + SmallLruPool + WakeHotSet + coalescing).
+    // WakeReadCache v3 tests (PinPool 64 MiB + SmallLruPool 512 MiB + WakeHotSet + missing-hot refill).
     std::vector<CacheSlot> table(kCacheSlots);
     std::vector<uint64_t> hotTable(kWakeHotCap);
-    std::vector<uint8_t> pool(size_t(kCacheSlots) * kCachePageBytes, 0);
-    auto slotPtr = [&](int32_t s) -> uint8_t * { return pool.data() + size_t(s) * kCachePageBytes; };
+    std::vector<uint8_t> slotTag(kCacheSlots, 0);
     WakeReadCacheMeta c;
     c.attach(table.data(), hotTable.data(), true);
 
@@ -181,7 +180,7 @@ int main() {
     for (uint64_t i = 0; i < 4; ++i) {
         int32_t s = c.beginFill(100 + i, 32, ep);
         assert(s >= 0 && !WakeReadCacheMeta::isPinSlot(s));
-        memset(slotPtr(s), int(0x10 + i), kCachePageBytes);
+        slotTag[size_t(s)] = uint8_t(0x10 + i);
         assert(c.finishFill(s, 100 + i, ep, true));
     }
     assert(c.lruValid == 4 && c.pinValid == 1);
@@ -193,14 +192,14 @@ int main() {
     int32_t slots[kCacheMaxReadPages] = {};
     uint32_t nPages = 0;
     assert(c.lookupAll(800, 32, slots, nPages) && nPages == 4);
-    assert(slotPtr(slots[0])[0] == 0x10 && slotPtr(slots[3])[0] == 0x13);
+    assert(slotTag[size_t(slots[0])] == 0x10 && slotTag[size_t(slots[3])] == 0x13);
     assert(table[slots[1]].pin == 1);
     c.unpinSlots(slots, nPages);
     assert(table[slots[1]].pin == 0);
     assert(!c.lookupAll(800, 40, slots, nPages) && nPages == 0);
 
-    // Wake-hot immunity: 100k non-hot SmallLruPool fills must NEVER evict PinPool page 500.
-    for (uint64_t p = 10000; p < 110000; ++p) {
+    // Wake-hot immunity: 200k non-hot SmallLruPool fills must NEVER evict PinPool page 500.
+    for (uint64_t p = 10000; p < 210000; ++p) {
         int32_t s = c.beginFill(p, 8, ep);
         assert(s >= 0 && !WakeReadCacheMeta::isPinSlot(s));
         assert(c.finishFill(s, p, ep, true));
@@ -209,15 +208,26 @@ int main() {
     assert(c.lookupAll(500 * 8, 8, slots, nPages) && nPages == 1 && WakeReadCacheMeta::isPinSlot(slots[0]));
     c.unpinSlots(slots, nPages);
 
-    // Write invalidates PinPool page 500, but WakeHotSet remembers it so next read refills PinPool.
+    // Write invalidates PinPool page 500, WakeHotSet remembers it, snapshotMissingHotPages catches it.
+    std::vector<uint64_t> missSnap(kWakeHotMaxEntries);
+    auto hasPage = [&](uint64_t target, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) if (missSnap[i] == target) return true;
+        return false;
+    };
+    uint32_t missN = c.snapshotMissingHotPages(missSnap.data(), kWakeHotMaxEntries);
+    assert(missN == 31 && !hasPage(500, missN));  // 500 filled, 501..531 still missing
     c.invalidateRange(500 * 8 + 2, 1);
     assert(!c.lookupAllPinOnly(500 * 8, 8));
     assert(c.isHot(500));
+    missN = c.snapshotMissingHotPages(missSnap.data(), kWakeHotMaxEntries);
+    assert(missN == 32 && hasPage(500, missN));
     ep = c.writeEpoch;
     int32_t sRefill = c.beginFill(500, 256, ep);
     assert(sRefill >= 0 && WakeReadCacheMeta::isPinSlot(sRefill));
     assert(c.finishFill(sRefill, 500, ep, true));
     assert(c.lookupAllPinOnly(500 * 8, 8));
+    missN = c.snapshotMissingHotPages(missSnap.data(), kWakeHotMaxEntries);
+    assert(missN == 31 && !hasPage(500, missN));
 
     // Coalescing hot pages into sorted ranges.
     c.markHotRange(1000 * 8, 24);
