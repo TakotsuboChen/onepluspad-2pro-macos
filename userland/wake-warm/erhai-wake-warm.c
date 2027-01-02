@@ -35,14 +35,21 @@ static const uint32_t kStateVersion = 2u;
 static const size_t kMaxRanges = 4096u;
 static const size_t kMaxPayloadBytes = kMaxRanges * 16u;
 enum {
-    kMaxPins = 32,
+    kMaxPins = 64,
     kMaxDyldMaps = 128,
 };
 static const size_t kCritPinMaxFile = 32u * 1024u * 1024u;
-static const size_t kCritPinCapBytes = 64u * 1024u * 1024u;
-static const size_t kDyldPinCapBytes = 192u * 1024u * 1024u;
-static const size_t kDyldPass1ShardCap = 8u * 1024u * 1024u;
+static const size_t kCritPinCapBytes = 128u * 1024u * 1024u;
+static const size_t kDyldPinCapStdBytes = 256u * 1024u * 1024u;
+static const size_t kDyldPinCapLgBytes = 1280u * 1024u * 1024u;
+static const size_t kDyldPhase2ReserveBytes = 128u * 1024u * 1024u;
+static const size_t kDyldDataPrefaultMaxBytes = 768u * 1024u * 1024u;
+static const size_t kDyldPass1ShardCap = 4u * 1024u * 1024u;
+static const size_t kDyldPrefaultChunkBytes = 16u * 1024u * 1024u;
 static const size_t kDyldWindowBytes = 64u * 1024u * 1024u;
+static const uint64_t kLargeRamThresholdBytes = 10ull * 1024ull * 1024ull * 1024ull;
+static const uint64_t kWarmAlignSectors = 128u; /* 64 KiB cluster align (idempotent) */
+static const uint64_t kWarmExpandMaxBytes = 32ull * 1024ull * 1024ull;
 static const size_t kL2pMaxRanges = 512u;
 static const size_t kL2pMaxBytes = 32u * 1024u * 1024u;
 static const size_t kL2pSliceBytes = 256u * 1024u;
@@ -88,6 +95,7 @@ struct dyld_map {
     size_t map_len;
     uint8_t *locked_bits;
     size_t total_pages;
+    int is_dylddata;
 };
 
 static const struct {
@@ -102,7 +110,18 @@ static const struct {
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", 0 },
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent", 0 },
+    { "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0 },
+    { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper", 0 },
+    { "/System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Versions/A/Resources/backgroundtaskmanagementd/..namedfork/rsrc", 0 },
+    { "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd/..namedfork/rsrc", 0 },
+    { "/System/Library/Frameworks/Contacts.framework/Support/contactsd/..namedfork/rsrc", 0 },
+    { "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored/..namedfork/rsrc", 0 },
+    { "/usr/libexec/remindd/..namedfork/rsrc", 0 },
     { "/usr/sbin/securityd", 0 },
     { "/usr/libexec/securityd_system", 0 },
     { "/usr/lib/dyld", 0 },
@@ -112,12 +131,15 @@ static const struct {
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_resample = 0;
 static size_t g_page_size = 16384u;
+static size_t g_dyld_cap_bytes = kDyldPinCapStdBytes;
+static int g_large_ram = 0;
 static struct pin_entry g_pins[kMaxPins];
 static size_t g_pin_count = 0;
 static size_t g_pin_bytes = 0;
 static struct dyld_map g_dyld_maps[kMaxDyldMaps];
 static size_t g_dyld_map_count = 0;
 static size_t g_dyld_bytes = 0;
+static int g_dylddata_prefaulted = 0;
 
 static void on_stop_signal(int sig) {
     (void)sig;
@@ -158,10 +180,22 @@ static void get_root_vol_uuid(uint8_t out[16]) {
     }
 }
 
+static void detect_ram_budget(void) {
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize >= kLargeRamThresholdBytes) {
+        g_large_ram = 1;
+        g_dyld_cap_bytes = kDyldPinCapLgBytes;
+    } else {
+        g_large_ram = 0;
+        g_dyld_cap_bytes = kDyldPinCapStdBytes;
+    }
+}
+
 static void raise_memlock_limit(void) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) return;
-    const rlim_t want = (rlim_t)(kCritPinCapBytes + kDyldPinCapBytes + 32u * 1024u * 1024u);
+    const rlim_t want = (rlim_t)(kCritPinCapBytes + g_dyld_cap_bytes + 32u * 1024u * 1024u);
     if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
         rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want) ? want : rl.rlim_max;
         (void)setrlimit(RLIMIT_MEMLOCK, &rl);
@@ -254,8 +288,12 @@ static int is_dyld_data_file(const char *path) {
     size_t n = strlen(path);
     if (n > 4 && strcmp(path + n - 4, ".map") == 0) return 0;
     if (n > 6 && strcmp(path + n - 6, ".atlas") == 0) return 0;
-    if (n > 13 && strcmp(path + n - 13, ".dyldlinkedit") == 0) return 0;
     return 1;
+}
+
+static int is_dylddata_shard(const char *path) {
+    size_t n = strlen(path);
+    return (n > 9 && strcmp(path + n - 9, ".dylddata") == 0);
 }
 
 static void open_dyld_maps(void) {
@@ -292,6 +330,7 @@ static void open_dyld_maps(void) {
                 g_dyld_maps[g_dyld_map_count].map_len = len;
                 g_dyld_maps[g_dyld_map_count].locked_bits = bits;
                 g_dyld_maps[g_dyld_map_count].total_pages = total_pages;
+                g_dyld_maps[g_dyld_map_count].is_dylddata = is_dylddata_shard(g.gl_pathv[i]);
                 ++g_dyld_map_count;
             }
             globfree(&g);
@@ -300,7 +339,64 @@ static void open_dyld_maps(void) {
     }
 }
 
-static size_t lock_dyld_pass(char *vec, size_t max_vec, int mask, size_t per_shard_cap, int *out_stop) {
+static size_t prefault_and_lock_dylddata(size_t cap) {
+    if (!g_large_ram || g_dylddata_prefaulted) return 0;
+    g_dylddata_prefaulted = 1;
+    size_t added = 0;
+    size_t shards = 0;
+    volatile uint8_t sink = 0;
+    int stop = 0;
+    for (size_t mi = 0; mi < g_dyld_map_count && !stop; ++mi) {
+        if (!g_dyld_maps[mi].is_dylddata) continue;
+        ++shards;
+        uint8_t *base = (uint8_t *)g_dyld_maps[mi].addr;
+        uint8_t *bits = g_dyld_maps[mi].locked_bits;
+        size_t total = g_dyld_maps[mi].map_len;
+        for (size_t off = 0; off < total && !stop; off += kDyldPrefaultChunkBytes) {
+            size_t chunk = total - off;
+            if (chunk > kDyldPrefaultChunkBytes) chunk = kDyldPrefaultChunkBytes;
+            if (added + chunk > kDyldDataPrefaultMaxBytes) {
+                chunk = ((kDyldDataPrefaultMaxBytes - added) / g_page_size) * g_page_size;
+                stop = 1;
+            }
+            if (g_dyld_bytes + chunk > cap) {
+                chunk = ((cap - g_dyld_bytes) / g_page_size) * g_page_size;
+                stop = 1;
+            }
+            if (chunk == 0) break;
+            for (size_t p = 0; p < chunk; p += g_page_size) {
+                sink ^= base[off + p];
+            }
+            if (mlock(base + off, chunk) == 0) {
+                size_t pg_start = off / g_page_size;
+                size_t pg_cnt = (chunk + g_page_size - 1u) / g_page_size;
+                for (size_t k = 0; k < pg_cnt; ++k) {
+                    size_t pk = pg_start + k;
+                    if (pk < g_dyld_maps[mi].total_pages) {
+                        bits[pk >> 3] |= (uint8_t)(1u << (pk & 7u));
+                    }
+                }
+                g_dyld_bytes += chunk;
+                added += chunk;
+            } else if (errno == ENOMEM || errno == EAGAIN || errno == EPERM) {
+                fprintf(stderr, "erhai-wake-warm: dylddata mlock stopped at %zu MiB: %s\n",
+                        g_dyld_bytes / (1024u * 1024u), strerror(errno));
+                stop = 1;
+            }
+            usleep(5000);
+        }
+    }
+    (void)sink;
+    if (shards > 0) {
+        fprintf(stderr, "erhai-wake-warm: dylddata prefault-mlock +%zu KiB across %zu shard(s)\n",
+                added / 1024u, shards);
+        fflush(stderr);
+    }
+    return added;
+}
+
+static size_t lock_dyld_pass(char *vec, size_t max_vec, int mask, size_t per_shard_cap,
+                             size_t total_cap, int *out_stop) {
     size_t added = 0;
     for (size_t mi = 0; mi < g_dyld_map_count && !(*out_stop); ++mi) {
         uint8_t *base = (uint8_t *)g_dyld_maps[mi].addr;
@@ -339,8 +435,8 @@ static size_t lock_dyld_pass(char *vec, size_t max_vec, int mask, size_t per_sha
                 if (shard_added + run_len > per_shard_cap) {
                     run_len = ((per_shard_cap - shard_added) / g_page_size) * g_page_size;
                 }
-                if (g_dyld_bytes + run_len > kDyldPinCapBytes) {
-                    run_len = ((kDyldPinCapBytes - g_dyld_bytes) / g_page_size) * g_page_size;
+                if (g_dyld_bytes + run_len > total_cap) {
+                    run_len = ((total_cap - g_dyld_bytes) / g_page_size) * g_page_size;
                     *out_stop = 1;
                 }
                 if (run_len > 0) {
@@ -368,20 +464,22 @@ static size_t lock_dyld_pass(char *vec, size_t max_vec, int mask, size_t per_sha
     return added;
 }
 
-static void lock_active_dyld_pages(void) {
+static void lock_active_dyld_pages(size_t cap) {
     open_dyld_maps();
-    if (g_dyld_map_count == 0 || g_dyld_bytes >= kDyldPinCapBytes) return;
+    if (g_dyld_map_count == 0 || g_dyld_bytes >= cap) return;
+    (void)prefault_and_lock_dylddata(cap);
+    if (g_dyld_bytes >= cap) return;
     size_t max_vec = kDyldWindowBytes / g_page_size;
     char *vec = (char *)malloc(max_vec);
     if (!vec) return;
     size_t added = 0;
     int stop = 0;
-    added += lock_dyld_pass(vec, max_vec, MINCORE_REFERENCED_OTHER, kDyldPass1ShardCap, &stop);
-    if (!stop) added += lock_dyld_pass(vec, max_vec, MINCORE_REFERENCED_OTHER, kDyldPinCapBytes, &stop);
-    if (!stop) added += lock_dyld_pass(vec, max_vec, MINCORE_INCORE, kDyldPinCapBytes, &stop);
+    added += lock_dyld_pass(vec, max_vec, MINCORE_REFERENCED_OTHER, kDyldPass1ShardCap, cap, &stop);
+    if (!stop) added += lock_dyld_pass(vec, max_vec, MINCORE_REFERENCED_OTHER, cap, cap, &stop);
+    if (!stop) added += lock_dyld_pass(vec, max_vec, MINCORE_INCORE, cap, cap, &stop);
     free(vec);
-    fprintf(stderr, "erhai-wake-warm: dyld mincore-mlock +%zu KiB (total %zu MiB across %zu map(s))\n",
-            added / 1024u, g_dyld_bytes / (1024u * 1024u), g_dyld_map_count);
+    fprintf(stderr, "erhai-wake-warm: dyld mincore-mlock +%zu KiB (total %zu/%zu MiB across %zu map(s))\n",
+            added / 1024u, g_dyld_bytes / (1024u * 1024u), cap / (1024u * 1024u), g_dyld_map_count);
     fflush(stderr);
 }
 
@@ -610,6 +708,89 @@ static int write_exact(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+static uint64_t find_whole_disk_blocks(io_service_t proxy) {
+    io_iterator_t it = MACH_PORT_NULL;
+    if (IORegistryEntryCreateIterator(proxy, kIOServicePlane, kIORegistryIterateRecursively, &it) != KERN_SUCCESS) {
+        return 0;
+    }
+    uint64_t total_blocks = 0;
+    io_registry_entry_t entry = MACH_PORT_NULL;
+    while ((entry = IOIteratorNext(it)) != MACH_PORT_NULL) {
+        if (IOObjectConformsTo(entry, "IOMedia")) {
+            CFTypeRef wholeProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Whole"), kCFAllocatorDefault, 0);
+            int is_whole = (wholeProp && CFGetTypeID(wholeProp) == CFBooleanGetTypeID() &&
+                            CFBooleanGetValue((CFBooleanRef)wholeProp));
+            if (wholeProp) CFRelease(wholeProp);
+            if (is_whole) {
+                CFTypeRef sizeProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Size"), kCFAllocatorDefault, 0);
+                int64_t s = 0;
+                if (sizeProp && CFGetTypeID(sizeProp) == CFNumberGetTypeID() &&
+                    CFNumberGetValue((CFNumberRef)sizeProp, kCFNumberSInt64Type, &s) && s > 0) {
+                    total_blocks = (uint64_t)s / kSectorBytes;
+                }
+                if (sizeProp) CFRelease(sizeProp);
+                if (total_blocks > 0) {
+                    IOObjectRelease(entry);
+                    break;
+                }
+            }
+        }
+        IOObjectRelease(entry);
+    }
+    IOObjectRelease(it);
+    return total_blocks;
+}
+
+static int cmp_hot_range(const void *a, const void *b) {
+    const struct hot_range *ra = (const struct hot_range *)a;
+    const struct hot_range *rb = (const struct hot_range *)b;
+    if (ra->block < rb->block) return -1;
+    if (ra->block > rb->block) return 1;
+    if (ra->count < rb->count) return -1;
+    if (ra->count > rb->count) return 1;
+    return 0;
+}
+
+static size_t align_and_merge_warm_ranges(struct hot_range *buf, size_t n, uint64_t total_blocks) {
+    if (n == 0) return 0;
+    uint64_t est_bytes = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (buf[i].count == 0) continue;
+        uint64_t lo = buf[i].block & ~(kWarmAlignSectors - 1u);
+        uint64_t end = buf[i].block + buf[i].count;
+        if (end < buf[i].block) continue;
+        uint64_t hi = (end + kWarmAlignSectors - 1u) & ~(kWarmAlignSectors - 1u);
+        if (hi < end) hi = end;
+        if (total_blocks > 0 && hi > total_blocks) hi = total_blocks & ~7ull;
+        if (hi <= lo) continue;
+        uint64_t span = hi - lo;
+        if (span > UINT32_MAX) continue;
+        if (est_bytes + span * kSectorBytes > kWarmExpandMaxBytes) break;
+        est_bytes += span * kSectorBytes;
+        buf[i].block = lo;
+        buf[i].count = (uint32_t)span;
+        buf[i].pad = 0;
+    }
+    qsort(buf, n, sizeof(*buf), cmp_hot_range);
+    size_t out = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (buf[i].count == 0) continue;
+        if (out > 0) {
+            uint64_t prev_end = buf[out - 1u].block + buf[out - 1u].count;
+            uint64_t cur_end = buf[i].block + buf[i].count;
+            if (buf[i].block <= prev_end && cur_end >= buf[i].block &&
+                (cur_end > prev_end ? (cur_end - buf[out - 1u].block) : buf[out - 1u].count) <= 256u * 8u) {
+                if (cur_end > prev_end) {
+                    buf[out - 1u].count = (uint32_t)(cur_end - buf[out - 1u].block);
+                }
+                continue;
+            }
+        }
+        buf[out++] = buf[i];
+    }
+    return out;
+}
+
 static int warm_from_file(io_service_t svc, const char *path,
                           const char os_build[32], const uint8_t vol_uuid[16]) {
     int fd = open(path, O_RDONLY);
@@ -651,11 +832,14 @@ static int warm_from_file(io_service_t svc, const char *path,
         return -1;
     }
     close(fd);
-    int rc = submit_warm_ranges(svc, buf, hdr.range_count);
+    uint64_t total_blocks = find_whole_disk_blocks(svc);
+    size_t send_n = (total_blocks > 0) ? align_and_merge_warm_ranges(buf, hdr.range_count, total_blocks)
+                                       : (size_t)hdr.range_count;
+    int rc = submit_warm_ranges(svc, buf, send_n);
     free(buf);
     if (rc > 0) {
-        fprintf(stderr, "erhai-wake-warm: warmed %u ranges (%zu B, build=%.31s)\n",
-                hdr.range_count, payload_len, os_build);
+        fprintf(stderr, "erhai-wake-warm: warmed %u -> %zu aligned range(s) (%zu B, build=%.31s)\n",
+                hdr.range_count, send_n, payload_len, os_build);
         fflush(stderr);
     }
     return rc;
@@ -729,10 +913,14 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    detect_ram_budget();
     raise_memlock_limit();
+    const size_t boot_dyld_cap = (g_dyld_cap_bytes > kDyldPhase2ReserveBytes)
+                                     ? (g_dyld_cap_bytes - kDyldPhase2ReserveBytes)
+                                     : g_dyld_cap_bytes;
     int kq = kqueue();
     pin_critical_files(kq);
-    lock_active_dyld_pages();
+    lock_active_dyld_pages(boot_dyld_cap);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -760,12 +948,12 @@ int main(int argc, char **argv) {
         }
         if (g_resample) {
             g_resample = 0;
-            lock_active_dyld_pages();
+            lock_active_dyld_pages(g_dyld_cap_bytes);
         }
         ++ticks;
-        /* Sample newly touched dyld pages once more ~60 s after launch. */
-        if (ticks == 3 && g_dyld_bytes < kDyldPinCapBytes) {
-            lock_active_dyld_pages();
+        /* Sample newly touched dyld pages once more ~60 s after launch using phase-2 reserve. */
+        if (ticks == 3 && g_dyld_bytes < g_dyld_cap_bytes) {
+            lock_active_dyld_pages(g_dyld_cap_bytes);
         }
         uint64_t gen = read_hot_gen(svc);
         if (gen > last_gen) {
