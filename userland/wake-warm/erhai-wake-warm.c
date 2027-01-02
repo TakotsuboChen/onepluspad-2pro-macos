@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Root LaunchDaemon for ErhaiUsbDiskProxy (v8):
+// Root LaunchDaemon for ErhaiUsbDiskProxy (v9):
 //   1. Persists WakeHotRanges across reboots with an OS-build + volume-UUID header
 //      (/var/db/erhai-wake-hot.bin, mode 0600) so OS updates never replay stale LBAs.
-//      Expands clusters to 256 KiB alignment (idempotent, 64 MiB cap) into PinPool.
-//   2. Maps uncompressed critical wake files via F_LOG2PHYS_EXT (+ dynamic Apple_APFS
-//      partition Base) into WakePinWarm so even cold boot #1 after an update hits PinPool.
-//   3. Warms critical wake files (including APFS ..namedfork/rsrc forks) and *.dylddata
-//      shards directly into XNU's shared clean UBC using sequential pread() — deliberately
-//      without mlock() because on macOS 27.3.1 / XNU 12377:
+//      Sorts, deduplicates, and expands clusters to 256 KiB alignment (112 MiB cap on
+//      >=10 GiB RAM, 56 MiB std) into full-associative PinPool.
+//   2. Maps critical wake files via F_LOG2PHYS_EXT (+ dynamic Apple_APFS partition Base)
+//      into WakePinWarm so even cold boot #1 after an update hits PinPool.
+//   3. Warms critical wake files (including APFS ..namedfork/rsrc forks and System.keychain),
+//      all *.dylddata / *.dyldreadonly shards, and live resident pages across all dyld shared
+//      cache shards (discovered via mincore(), no hardcoded shard numbers) using sequential
+//      pread() followed by read-only mmap(PROT_READ, MAP_PRIVATE) page-touch + munmap() —
+//      deliberately WITHOUT mlock() because on macOS 27.3.1 / XNU 12377:
 //        - mlock() on MAP_PRIVATE triggers VMRL_EX_RESOLVE_COW_AND_OBJ + VM_PROT_WRITE
 //          faulting, cloning ~1.37 GiB into private dirty shadow RAM with 0 B shared UBC;
 //        - mlock() on MAP_SHARED triggers CODESIGNING Invalid Page kills on shared cache.
-//      Pure pread() keeps 0 B dirty footprint, 0 B wired overhead, and SIP intact, while
-//      EVFILT_VNODE re-warms mutable files when modified.
+//      Pure pread() alone leaves sequential pages in Pages speculative/inactive where
+//      vm_pageout evicts them in minutes. Read-only MAP_PRIVATE touch (no mlock) promotes
+//      shared clean UBC pages to Pages active with 0 B dirty footprint and 0 B wired overhead.
 // Exits 0 quietly when ErhaiUsbDiskProxy is not present.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -26,6 +30,7 @@
 #include <string.h>
 #include <sys/attr.h>
 #include <sys/event.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -42,9 +47,12 @@ enum {
     kMaxWatches = 64,
 };
 static const size_t kCritWarmMaxFile = 32u * 1024u * 1024u;
-static const size_t kCritWarmCapBytes = 128u * 1024u * 1024u;
-static const size_t kDyldDataWarmLgBytes = 768u * 1024u * 1024u;
-static const size_t kDyldDataWarmStdBytes = 192u * 1024u * 1024u;
+static const size_t kCritWarmCapBytes = 160u * 1024u * 1024u;
+static const size_t kDyldDataWarmLgBytes = 896u * 1024u * 1024u;   /* covers .dylddata (575M) + .dyldreadonly (180M) */
+static const size_t kDyldDataWarmStdBytes = 256u * 1024u * 1024u;
+static const size_t kDyldActiveWarmLgBytes = 1536u * 1024u * 1024u; /* mincore()-resident pages across all 84 dyld shards */
+static const size_t kDyldActiveWarmStdBytes = 256u * 1024u * 1024u;
+static const size_t kDyldChunkMapBytes = 64u * 1024u * 1024u;
 static const size_t kReadBufBytes = 1024u * 1024u;
 static const size_t kYieldStrideBytes = 16u * 1024u * 1024u;
 static const uint64_t kLargeRamThresholdBytes = 10ull * 1024ull * 1024ull * 1024ull;
@@ -53,7 +61,7 @@ static const uint64_t kWarmExpandLgBytes = 112ull * 1024ull * 1024ull;
 static const uint64_t kWarmExpandStdBytes = 56ull * 1024ull * 1024ull;
 static const uint64_t kWarmMergeMaxSectors = 256u * 8u; /* 1 MiB max merged run */
 static const size_t kL2pMaxRanges = 512u;
-static const size_t kL2pMaxBytes = 32u * 1024u * 1024u;
+static const size_t kL2pMaxBytes = 16u * 1024u * 1024u;
 static const size_t kL2pSliceBytes = 256u * 1024u;
 static const uint64_t kSectorBytes = 512u;
 static const uint64_t kCachePageBytes = 4096u;
@@ -89,6 +97,7 @@ static const struct {
     { "/private/etc/pam.d/screensaver", 1 },
     { "/private/etc/pam.d/other", 1 },
     { "/private/var/db/SystemKey", 1 },
+    { "/Library/Keychains/System.keychain", 1 },
     { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow", 0 },
     { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", 0 },
@@ -100,16 +109,21 @@ static const struct {
     { "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Versions/A/Resources/backgroundtaskmanagementd/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd/..namedfork/rsrc", 0 },
     { "/System/Library/Frameworks/Contacts.framework/Support/contactsd/..namedfork/rsrc", 0 },
+    { "/System/Library/Frameworks/ManagedAppDistribution.framework/Support/managedappdistributiond/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored/..namedfork/rsrc", 0 },
+    { "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstoreagent/..namedfork/rsrc", 0 },
     { "/System/Library/Image Capture/Support/icdd/..namedfork/rsrc", 0 },
     { "/usr/libexec/apfsd/..namedfork/rsrc", 0 },
     { "/usr/libexec/nesessionmanager/..namedfork/rsrc", 0 },
+    { "/usr/libexec/airportd/..namedfork/rsrc", 0 },
+    { "/usr/libexec/configd/..namedfork/rsrc", 0 },
     { "/usr/libexec/remindd/..namedfork/rsrc", 0 },
     { "/usr/sbin/securityd", 0 },
     { "/usr/libexec/securityd_system", 0 },
@@ -122,7 +136,9 @@ static volatile sig_atomic_t g_rewarm = 0;
 static struct watch_entry g_watches[kMaxWatches];
 static size_t g_watch_count = 0;
 static size_t g_dylddata_cap = kDyldDataWarmStdBytes;
+static size_t g_dyld_active_cap = kDyldActiveWarmStdBytes;
 static uint64_t g_warm_expand_cap = kWarmExpandStdBytes;
+static volatile uint8_t g_touch_sink = 0;
 
 static void on_stop_signal(int sig) {
     (void)sig;
@@ -164,11 +180,76 @@ static void detect_ram_budget(void) {
     size_t len = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize >= kLargeRamThresholdBytes) {
         g_dylddata_cap = kDyldDataWarmLgBytes;
+        g_dyld_active_cap = kDyldActiveWarmLgBytes;
         g_warm_expand_cap = kWarmExpandLgBytes;
     } else {
         g_dylddata_cap = kDyldDataWarmStdBytes;
+        g_dyld_active_cap = kDyldActiveWarmStdBytes;
         g_warm_expand_cap = kWarmExpandStdBytes;
     }
+}
+
+// Read-only MAP_PRIVATE touch WITHOUT mlock(): promotes shared clean UBC pages out of
+// Pages speculative/inactive into Pages active with 0 B dirty and 0 B wired overhead.
+static size_t touch_active_fd(int fd, uint64_t max_bytes, int only_resident, int yield_chunks) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return 0;
+    }
+    long pg_l = sysconf(_SC_PAGESIZE);
+    size_t pg = (pg_l > 0) ? (size_t)pg_l : 16384u;
+    uint64_t target = (uint64_t)st.st_size;
+    if (target > max_bytes) target = max_bytes;
+    uint64_t off = 0;
+    size_t touched = 0;
+    uint64_t since_yield = 0;
+    uint8_t sink = 0;
+    char *vec = NULL;
+    size_t vec_cap = 0;
+    while (off < target && !g_stop) {
+        uint64_t rem = target - off;
+        size_t chunk = (rem > kDyldChunkMapBytes) ? kDyldChunkMapBytes : (size_t)rem;
+        void *addr = mmap(NULL, chunk, PROT_READ, MAP_PRIVATE, fd, (off_t)off);
+        if (addr == MAP_FAILED) {
+            off += chunk;
+            continue;
+        }
+        const volatile uint8_t *p = (const volatile uint8_t *)addr;
+        size_t npages = (chunk + pg - 1u) / pg;
+        if (only_resident) {
+            if (npages > vec_cap) {
+                char *nv = (char *)realloc(vec, npages);
+                if (nv) { vec = nv; vec_cap = npages; }
+            }
+            if (vec && mincore(addr, chunk, vec) == 0) {
+                for (size_t i = 0; i < npages && !g_stop; ++i) {
+                    if ((vec[i] & MINCORE_INCORE) != 0) {
+                        size_t byte_off = i * pg;
+                        if (byte_off < chunk) {
+                            sink ^= p[byte_off];
+                            touched += pg;
+                            since_yield += pg;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (size_t byte_off = 0; byte_off < chunk && !g_stop; byte_off += pg) {
+                sink ^= p[byte_off];
+                touched += pg;
+                since_yield += pg;
+                if (yield_chunks && since_yield >= kYieldStrideBytes) {
+                    since_yield = 0;
+                    usleep(5000);
+                }
+            }
+        }
+        (void)munmap(addr, chunk);
+        off += chunk;
+    }
+    free(vec);
+    g_touch_sink ^= sink;
+    return touched;
 }
 
 static size_t pread_warm_fd(int fd, uint64_t max_bytes, uint8_t *buf, size_t buf_cap, int yield_chunks) {
@@ -215,7 +296,10 @@ static size_t warm_path_and_watch(const char *path, int watch_vnode, int kq,
     if (fd < 0) return 0;
     size_t max_b = (remaining < kCritWarmMaxFile) ? remaining : kCritWarmMaxFile;
     size_t got = pread_warm_fd(fd, (uint64_t)max_b, buf, buf_cap, 0);
-    if (got > 0) *ok_out = 1;
+    if (got > 0) {
+        (void)touch_active_fd(fd, (uint64_t)got, 0, 0);
+        *ok_out = 1;
+    }
     if (watch_vnode && kq >= 0 && g_watch_count < kMaxWatches) {
         size_t idx = g_watch_count++;
         memset(&g_watches[idx], 0, sizeof(g_watches[idx]));
@@ -245,7 +329,8 @@ static void reload_watched_entry(size_t idx, int kq, uint8_t *buf, size_t buf_ca
         (void)kevent(kq, &ev, 1, NULL, 0, NULL);
     }
     size_t got = pread_warm_fd(fd, (uint64_t)kCritWarmMaxFile, buf, buf_cap, 0);
-    fprintf(stderr, "erhai-wake-warm: re-warmed modified file %s (%zu KiB)\n",
+    if (got > 0) (void)touch_active_fd(fd, (uint64_t)got, 0, 0);
+    fprintf(stderr, "erhai-wake-warm: re-warmed+activated %s (%zu KiB)\n",
             w->path, got / 1024u);
     fflush(stderr);
 }
@@ -278,7 +363,7 @@ static void warm_critical_files(int kq, int register_watches, uint8_t *buf, size
         }
         globfree(&g);
     }
-    fprintf(stderr, "erhai-wake-warm: ubc-warmed %zu/%zu critical file(s) (%zu KiB, 0 B dirty)\n",
+    fprintf(stderr, "erhai-wake-warm: active-warmed %zu/%zu critical file(s) (%zu KiB, 0 B dirty, no mlock)\n",
             total_ok, total_seen, total_bytes / 1024u);
     fflush(stderr);
 }
@@ -286,7 +371,9 @@ static void warm_critical_files(int kq, int register_watches, uint8_t *buf, size
 static void warm_dylddata_ubc(uint8_t *buf, size_t buf_cap) {
     static const char *const kGlobs[] = {
         "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e*.dylddata",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e*.dyldreadonly",
         "/System/Library/dyld/dyld_shared_cache_arm64e*.dylddata",
+        "/System/Library/dyld/dyld_shared_cache_arm64e*.dyldreadonly",
     };
     size_t total_bytes = 0;
     size_t shards = 0;
@@ -299,19 +386,58 @@ static void warm_dylddata_ubc(uint8_t *buf, size_t buf_cap) {
                 if (fd < 0) continue;
                 size_t got = pread_warm_fd(fd, (uint64_t)(g_dylddata_cap - total_bytes),
                                            buf, buf_cap, 1);
-                close(fd);
                 if (got > 0) {
+                    (void)touch_active_fd(fd, (uint64_t)got, 0, 1);
                     total_bytes += got;
                     ++shards;
                 }
+                close(fd);
             }
             globfree(&g);
-            if (shards > 0) break;
         }
+        if (gi == 1 && shards > 0) break; /* Preboot Cryptex path satisfied both data + ro */
     }
     if (shards > 0) {
-        fprintf(stderr, "erhai-wake-warm: dylddata ubc-warmed %zu KiB across %zu shard(s) (0 B dirty)\n",
+        fprintf(stderr, "erhai-wake-warm: dylddata+ro active-warmed %zu KiB across %zu shard(s) (0 B dirty)\n",
                 total_bytes / 1024u, shards);
+        fflush(stderr);
+    }
+
+    static const char *const kAllGlobs[] = {
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e*",
+        "/System/Library/dyld/dyld_shared_cache_arm64e*",
+    };
+    size_t active_bytes = 0;
+    size_t active_shards = 0;
+    for (size_t gi = 0; gi < sizeof(kAllGlobs) / sizeof(kAllGlobs[0]); ++gi) {
+        glob_t g;
+        memset(&g, 0, sizeof(g));
+        if (glob(kAllGlobs[gi], 0, NULL, &g) == 0) {
+            for (size_t i = 0; i < g.gl_pathc && active_bytes < g_dyld_active_cap && !g_stop; ++i) {
+                const char *p = g.gl_pathv[i];
+                size_t plen = strlen(p);
+                if ((plen > 9 && strcmp(p + plen - 9, ".dylddata") == 0) ||
+                    (plen > 13 && strcmp(p + plen - 13, ".dyldreadonly") == 0) ||
+                    (plen > 4 && strcmp(p + plen - 4, ".map") == 0) ||
+                    (plen > 6 && strcmp(p + plen - 6, ".atlas") == 0)) {
+                    continue;
+                }
+                int fd = open(p, O_RDONLY);
+                if (fd < 0) continue;
+                size_t got = touch_active_fd(fd, (uint64_t)(g_dyld_active_cap - active_bytes), 1, 0);
+                close(fd);
+                if (got > 0) {
+                    active_bytes += got;
+                    ++active_shards;
+                }
+            }
+            globfree(&g);
+            if (active_shards > 0) break;
+        }
+    }
+    if (active_shards > 0) {
+        fprintf(stderr, "erhai-wake-warm: dyld-shards mincore-activated %zu KiB across %zu shard(s) (0 B dirty, no mlock)\n",
+                active_bytes / 1024u, active_shards);
         fflush(stderr);
     }
 }
@@ -407,7 +533,12 @@ static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
     int fd = open(path, O_RDONLY);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (st.st_flags & UF_COMPRESSED) != 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return;
+    }
+    int is_rsrc = (strstr(path, "/..namedfork/rsrc") != NULL);
+    if ((st.st_flags & UF_COMPRESSED) != 0 && !is_rsrc) {
         close(fd);
         return;
     }
@@ -439,7 +570,7 @@ static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
                 out[*out_n].block = abs_byte / kSectorBytes;
                 out[*out_n].count = (uint32_t)(aligned_len / kSectorBytes);
                 out[*out_n].pad = 0;
-                if (*logged < 3) {
+                if (*logged < 6) {
                     fprintf(stderr, "erhai-wake-warm: l2p sample %s devOff=%llu -> lba=%llu+%u\n",
                             path, (unsigned long long)phys_off,
                             (unsigned long long)out[*out_n].block, out[*out_n].count);
