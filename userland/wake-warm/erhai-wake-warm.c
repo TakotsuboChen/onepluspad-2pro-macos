@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Minimal root LaunchDaemon that persists ErhaiUsbDiskProxy's WakeHotRanges
-// across reboots and replays them via WakePinWarm on boot so even W1 hits
-// PinPool. Exits 0 quietly when ErhaiUsbDiskProxy is not present.
+// Root LaunchDaemon for ErhaiUsbDiskProxy (v6):
+//   1. Persists WakeHotRanges across reboots with an OS-build + volume-UUID header
+//      (/var/db/erhai-wake-hot.bin, mode 0600) so OS updates never replay stale LBAs.
+//   2. Maps uncompressed critical wake files via F_LOG2PHYS_EXT (+ dynamic Apple_APFS
+//      partition Base) into WakePinWarm so even cold boot #1 after an update hits PinPool.
+//   3. Pins critical wake files and active dyld_shared_cache 16 KiB pages directly inside
+//      XNU's own UBC using mmap(PROT_READ, MAP_PRIVATE) + mlock() + mincore() (zero double-
+//      buffering, SIP stays on), watching mutable files with kqueue EVFILT_VNODE.
+// Exits 0 quietly when ErhaiUsbDiskProxy is not present.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <signal.h>
@@ -11,70 +18,376 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 static const char *kStatePath = "/var/db/erhai-wake-hot.bin";
 static const char *kStateTmp  = "/var/db/erhai-wake-hot.bin.tmp";
-static const size_t kMaxBytes = 4096u * 16u;
-static const size_t kCritChunk = 65536u;
-static const size_t kCritMaxFile = 8u * 1024u * 1024u;
-static volatile sig_atomic_t g_stop = 0;
+static const uint32_t kStateMagic = 0x57485245u; /* "ERHW" */
+static const uint32_t kStateVersion = 2u;
+static const size_t kMaxRanges = 4096u;
+static const size_t kMaxPayloadBytes = kMaxRanges * 16u;
+static const size_t kMaxPins = 32u;
+static const size_t kMaxDyldMaps = 16u;
+static const size_t kCritPinMaxFile = 16u * 1024u * 1024u;
+static const size_t kCritPinCapBytes = 64u * 1024u * 1024u;
+static const size_t kDyldPinCapBytes = 192u * 1024u * 1024u;
+static const size_t kDyldWindowBytes = 64u * 1024u * 1024u;
+static const size_t kL2pMaxRanges = 512u;
+static const size_t kL2pMaxBytes = 32u * 1024u * 1024u;
+static const size_t kL2pSliceBytes = 256u * 1024u;
+static const uint64_t kSectorBytes = 512u;
+static const uint64_t kCachePageBytes = 4096u;
 
-static const char *const kCriticalFiles[] = {
-    "/private/etc/pam.d/screensaver",
-    "/private/etc/pam.d/other",
-    "/private/var/db/SystemKey",
-    "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow",
-    "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow/..namedfork/rsrc",
-    "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
-    "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter/..namedfork/rsrc",
-    "/usr/lib/dyld",
-    "/usr/lib/dyld/..namedfork/rsrc",
+#ifndef UF_COMPRESSED
+#define UF_COMPRESSED 0x00000020u
+#endif
+#ifndef MINCORE_INCORE
+#define MINCORE_INCORE 0x1
+#endif
+#ifndef MINCORE_REFERENCED_OTHER
+#define MINCORE_REFERENCED_OTHER 0x8
+#endif
+
+struct hot_file_header {
+    uint32_t magic;
+    uint32_t version;
+    char os_build[32];
+    uint8_t vol_uuid[16];
+    uint32_t range_count;
+    uint32_t reserved;
 };
+
+struct hot_range {
+    uint64_t block;
+    uint32_t count;
+    uint32_t pad;
+};
+
+struct pin_entry {
+    char path[512];
+    int fd;
+    void *addr;
+    size_t map_len;
+    int watch_vnode;
+};
+
+struct dyld_map {
+    int fd;
+    void *addr;
+    size_t map_len;
+    uint8_t *locked_bits;
+    size_t total_pages;
+};
+
+static const struct {
+    const char *path;
+    int watch_vnode;
+} kCriticalFiles[] = {
+    { "/private/etc/pam.d/screensaver", 1 },
+    { "/private/etc/pam.d/other", 1 },
+    { "/private/var/db/SystemKey", 1 },
+    { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow", 0 },
+    { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", 0 },
+    { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter/..namedfork/rsrc", 0 },
+    { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0 },
+    { "/usr/sbin/securityd", 0 },
+    { "/usr/lib/dyld", 0 },
+    { "/usr/lib/dyld/..namedfork/rsrc", 0 },
+};
+
+static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_resample = 0;
+static size_t g_page_size = 16384u;
+static struct pin_entry g_pins[kMaxPins];
+static size_t g_pin_count = 0;
+static size_t g_pin_bytes = 0;
+static struct dyld_map g_dyld_maps[kMaxDyldMaps];
+static size_t g_dyld_map_count = 0;
+static size_t g_dyld_bytes = 0;
 
 static void on_stop_signal(int sig) {
     (void)sig;
     g_stop = 1;
 }
 
-static size_t prefetch_one_file(const char *path, uint8_t *buf) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-#ifdef F_NOCACHE
-    (void)fcntl(fd, F_NOCACHE, 1);
-#endif
-    size_t total = 0;
-    while (total < kCritMaxFile) {
-        ssize_t n = pread(fd, buf, kCritChunk, (off_t)total);
-        if (n <= 0) break;
-        total += (size_t)n;
-        if ((size_t)n < kCritChunk) break;
-    }
-    close(fd);
-    return total;
+static void on_resample_signal(int sig) {
+    (void)sig;
+    g_resample = 1;
 }
 
-static void warm_critical_files(void) {
-    uint8_t *buf = (uint8_t *)malloc(kCritChunk);
-    if (!buf) return;
-    size_t files = 0, bytes = 0;
+static size_t round_up_page(size_t n) {
+    return (n + g_page_size - 1u) & ~(g_page_size - 1u);
+}
+
+static void get_os_build(char out[32]) {
+    memset(out, 0, 32);
+    size_t len = 31;
+    if (sysctlbyname("kern.osversion", out, &len, NULL, 0) != 0) {
+        out[0] = '\0';
+    }
+    out[31] = '\0';
+}
+
+static void get_root_vol_uuid(uint8_t out[16]) {
+    memset(out, 0, 16);
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+    struct {
+        uint32_t length;
+        uuid_t uuid;
+    } __attribute__((packed)) buf;
+    memset(&buf, 0, sizeof(buf));
+    if (getattrlist("/", &al, &buf, sizeof(buf), 0) == 0 && buf.length >= sizeof(buf)) {
+        memcpy(out, buf.uuid, 16);
+    }
+}
+
+static void raise_memlock_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) return;
+    const rlim_t want = (rlim_t)(kCritPinCapBytes + kDyldPinCapBytes + 32u * 1024u * 1024u);
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
+        rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want) ? want : rl.rlim_max;
+        (void)setrlimit(RLIMIT_MEMLOCK, &rl);
+    }
+}
+
+static void unpin_entry(struct pin_entry *e) {
+    if (e->addr && e->map_len > 0) {
+        (void)munlock(e->addr, e->map_len);
+        (void)munmap(e->addr, e->map_len);
+        if (g_pin_bytes >= e->map_len) g_pin_bytes -= e->map_len;
+        else g_pin_bytes = 0;
+    }
+    e->addr = NULL;
+    e->map_len = 0;
+    if (e->fd >= 0) {
+        close(e->fd);
+        e->fd = -1;
+    }
+}
+
+static int pin_entry_open_and_lock(struct pin_entry *e, int kq, uintptr_t idx) {
+    unpin_entry(e);
+    int fd = open(e->path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+    e->fd = fd;
+    if (e->watch_vnode && kq >= 0) {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+               NOTE_DELETE | NOTE_RENAME | NOTE_WRITE | NOTE_EXTEND, 0, (void *)idx);
+        (void)kevent(kq, &ev, 1, NULL, 0, NULL);
+    }
+    if ((size_t)st.st_size > kCritPinMaxFile) return 0;
+    size_t map_len = round_up_page((size_t)st.st_size);
+    if (g_pin_bytes + map_len > kCritPinCapBytes) return 0;
+    void *addr = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (addr == MAP_FAILED) return 0;
+    if (mlock(addr, map_len) != 0) {
+        fprintf(stderr, "erhai-wake-warm: mlock(%s, %zu) failed: %s\n",
+                e->path, map_len, strerror(errno));
+        (void)munmap(addr, map_len);
+        return 0;
+    }
+    e->addr = addr;
+    e->map_len = map_len;
+    g_pin_bytes += map_len;
+    return 1;
+}
+
+static void add_critical_pin(const char *path, int watch_vnode, int kq) {
+    if (g_pin_count >= kMaxPins) return;
+    struct pin_entry *e = &g_pins[g_pin_count];
+    memset(e, 0, sizeof(*e));
+    e->fd = -1;
+    e->watch_vnode = watch_vnode;
+    (void)snprintf(e->path, sizeof(e->path), "%s", path);
+    int locked = pin_entry_open_and_lock(e, kq, g_pin_count);
+    if (locked || e->fd >= 0) {
+        ++g_pin_count;
+    }
+}
+
+static void pin_critical_files(int kq) {
     for (size_t i = 0; i < sizeof(kCriticalFiles) / sizeof(kCriticalFiles[0]); ++i) {
-        size_t n = prefetch_one_file(kCriticalFiles[i], buf);
-        if (n > 0) { ++files; bytes += n; }
+        add_critical_pin(kCriticalFiles[i].path, kCriticalFiles[i].watch_vnode, kq);
     }
     glob_t g;
     memset(&g, 0, sizeof(g));
     if (glob("/Users/*/Library/Keychains/login.keychain-db", 0, NULL, &g) == 0) {
         for (size_t i = 0; i < g.gl_pathc; ++i) {
-            size_t n = prefetch_one_file(g.gl_pathv[i], buf);
-            if (n > 0) { ++files; bytes += n; }
+            add_critical_pin(g.gl_pathv[i], 1, kq);
         }
         globfree(&g);
     }
-    free(buf);
-    fprintf(stderr, "erhai-wake-warm: prefetched %zu critical file(s) (%zu KiB)\n", files, bytes / 1024u);
+    size_t locked = 0;
+    for (size_t i = 0; i < g_pin_count; ++i) {
+        if (g_pins[i].addr) ++locked;
+    }
+    fprintf(stderr, "erhai-wake-warm: mlocked %zu/%zu critical file(s) (%zu KiB in UBC)\n",
+            locked, g_pin_count, g_pin_bytes / 1024u);
     fflush(stderr);
+}
+
+static int is_dyld_data_file(const char *path) {
+    size_t n = strlen(path);
+    if (n > 4 && strcmp(path + n - 4, ".map") == 0) return 0;
+    if (n > 6 && strcmp(path + n - 6, ".atlas") == 0) return 0;
+    return 1;
+}
+
+static void open_dyld_maps(void) {
+    if (g_dyld_map_count > 0) return;
+    static const char *const kGlobs[] = {
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e*",
+        "/System/Library/dyld/dyld_shared_cache_arm64e*",
+    };
+    for (size_t gi = 0; gi < sizeof(kGlobs) / sizeof(kGlobs[0]); ++gi) {
+        glob_t g;
+        memset(&g, 0, sizeof(g));
+        if (glob(kGlobs[gi], 0, NULL, &g) == 0) {
+            for (size_t i = 0; i < g.gl_pathc && g_dyld_map_count < kMaxDyldMaps; ++i) {
+                if (!is_dyld_data_file(g.gl_pathv[i])) continue;
+                int fd = open(g.gl_pathv[i], O_RDONLY);
+                if (fd < 0) continue;
+                struct stat st;
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+                    close(fd);
+                    continue;
+                }
+                size_t len = (size_t)st.st_size;
+                void *addr = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (addr == MAP_FAILED) {
+                    close(fd);
+                    continue;
+                }
+                size_t total_pages = (len + g_page_size - 1u) / g_page_size;
+                uint8_t *bits = (uint8_t *)calloc((total_pages + 7u) / 8u, 1);
+                if (!bits) {
+                    (void)munmap(addr, len);
+                    close(fd);
+                    continue;
+                }
+                g_dyld_maps[g_dyld_map_count].fd = fd;
+                g_dyld_maps[g_dyld_map_count].addr = addr;
+                g_dyld_maps[g_dyld_map_count].map_len = len;
+                g_dyld_maps[g_dyld_map_count].locked_bits = bits;
+                g_dyld_maps[g_dyld_map_count].total_pages = total_pages;
+                ++g_dyld_map_count;
+            }
+            globfree(&g);
+            if (g_dyld_map_count > 0) break;
+        }
+    }
+}
+
+static void lock_active_dyld_pages(void) {
+    open_dyld_maps();
+    if (g_dyld_map_count == 0 || g_dyld_bytes >= kDyldPinCapBytes) return;
+    size_t max_vec = kDyldWindowBytes / g_page_size;
+    char *vec = (char *)malloc(max_vec);
+    if (!vec) return;
+    size_t added = 0;
+    int stop = 0;
+    for (size_t mi = 0; mi < g_dyld_map_count && !stop; ++mi) {
+        uint8_t *base = (uint8_t *)g_dyld_maps[mi].addr;
+        uint8_t *bits = g_dyld_maps[mi].locked_bits;
+        size_t total = g_dyld_maps[mi].map_len;
+        for (size_t off = 0; off < total && !stop; off += kDyldWindowBytes) {
+            size_t win = total - off;
+            if (win > kDyldWindowBytes) win = kDyldWindowBytes;
+            size_t npages = (win + g_page_size - 1u) / g_page_size;
+            if (npages > max_vec) npages = max_vec;
+            size_t base_pg = off / g_page_size;
+            if (mincore(base + off, win, vec) != 0) continue;
+            size_t i = 0;
+            while (i < npages && !stop) {
+                size_t pg_i = base_pg + i;
+                int active = ((vec[i] & (MINCORE_INCORE | MINCORE_REFERENCED_OTHER)) != 0) &&
+                             ((bits[pg_i >> 3] & (1u << (pg_i & 7u))) == 0);
+                if (!active) {
+                    ++i;
+                    continue;
+                }
+                size_t j = i + 1u;
+                while (j < npages) {
+                    size_t pg_j = base_pg + j;
+                    int next_active = ((vec[j] & (MINCORE_INCORE | MINCORE_REFERENCED_OTHER)) != 0) &&
+                                      ((bits[pg_j >> 3] & (1u << (pg_j & 7u))) == 0);
+                    if (!next_active) break;
+                    ++j;
+                }
+                size_t run_off = off + i * g_page_size;
+                size_t run_len = (j - i) * g_page_size;
+                if (run_off + run_len > total) {
+                    run_len = total - run_off;
+                }
+                if (g_dyld_bytes + run_len > kDyldPinCapBytes) {
+                    run_len = kDyldPinCapBytes - g_dyld_bytes;
+                    run_len = (run_len / g_page_size) * g_page_size;
+                    stop = 1;
+                }
+                if (run_len > 0) {
+                    if (mlock(base + run_off, run_len) == 0) {
+                        size_t locked_pgs = (run_len + g_page_size - 1u) / g_page_size;
+                        for (size_t k = 0; k < locked_pgs; ++k) {
+                            size_t pk = pg_i + k;
+                            if (pk < g_dyld_maps[mi].total_pages) {
+                                bits[pk >> 3] |= (uint8_t)(1u << (pk & 7u));
+                            }
+                        }
+                        g_dyld_bytes += run_len;
+                        added += run_len;
+                    } else if (errno == ENOMEM || errno == EAGAIN || errno == EPERM) {
+                        fprintf(stderr, "erhai-wake-warm: dyld mlock stopped at %zu MiB: %s\n",
+                                g_dyld_bytes / (1024u * 1024u), strerror(errno));
+                        stop = 1;
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+    free(vec);
+    fprintf(stderr, "erhai-wake-warm: dyld mincore-mlock +%zu KiB (total %zu MiB across %zu map(s))\n",
+            added / 1024u, g_dyld_bytes / (1024u * 1024u), g_dyld_map_count);
+    fflush(stderr);
+}
+
+static void release_all_pins(void) {
+    for (size_t i = 0; i < g_pin_count; ++i) {
+        unpin_entry(&g_pins[i]);
+    }
+    g_pin_count = 0;
+    for (size_t i = 0; i < g_dyld_map_count; ++i) {
+        if (g_dyld_maps[i].addr && g_dyld_maps[i].map_len > 0) {
+            (void)munlock(g_dyld_maps[i].addr, g_dyld_maps[i].map_len);
+            (void)munmap(g_dyld_maps[i].addr, g_dyld_maps[i].map_len);
+        }
+        if (g_dyld_maps[i].locked_bits) {
+            free(g_dyld_maps[i].locked_bits);
+            g_dyld_maps[i].locked_bits = NULL;
+        }
+        if (g_dyld_maps[i].fd >= 0) close(g_dyld_maps[i].fd);
+    }
+    g_dyld_map_count = 0;
+    g_dyld_bytes = 0;
 }
 
 static io_service_t find_proxy(int wait_sec) {
@@ -86,6 +399,155 @@ static io_service_t find_proxy(int wait_sec) {
         if (i < wait_sec) sleep(1);
     }
     return MACH_PORT_NULL;
+}
+
+static uint64_t find_apfs_base_bytes(io_service_t proxy) {
+    io_iterator_t it = MACH_PORT_NULL;
+    if (IORegistryEntryCreateIterator(proxy, kIOServicePlane, kIORegistryIterateRecursively, &it) != KERN_SUCCESS) {
+        return 0;
+    }
+    uint64_t best_base = 0;
+    uint64_t best_size = 0;
+    io_registry_entry_t entry = MACH_PORT_NULL;
+    while ((entry = IOIteratorNext(it)) != MACH_PORT_NULL) {
+        if (IOObjectConformsTo(entry, "IOMedia")) {
+            CFTypeRef content = IORegistryEntryCreateCFProperty(entry, CFSTR("Content"), kCFAllocatorDefault, 0);
+            if (content && CFGetTypeID(content) == CFStringGetTypeID() &&
+                CFStringCompare((CFStringRef)content, CFSTR("Apple_APFS"), 0) == kCFCompareEqualTo) {
+                CFTypeRef baseProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Base"), kCFAllocatorDefault, 0);
+                CFTypeRef sizeProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Size"), kCFAllocatorDefault, 0);
+                int64_t b = 0, s = 0;
+                if (baseProp && CFGetTypeID(baseProp) == CFNumberGetTypeID() &&
+                    CFNumberGetValue((CFNumberRef)baseProp, kCFNumberSInt64Type, &b) && b >= 0) {
+                    if (sizeProp && CFGetTypeID(sizeProp) == CFNumberGetTypeID()) {
+                        (void)CFNumberGetValue((CFNumberRef)sizeProp, kCFNumberSInt64Type, &s);
+                    }
+                    if (best_size == 0 || (uint64_t)(s > 0 ? s : 1) > best_size) {
+                        best_base = (uint64_t)b;
+                        best_size = (uint64_t)(s > 0 ? s : 1);
+                    }
+                }
+                if (baseProp) CFRelease(baseProp);
+                if (sizeProp) CFRelease(sizeProp);
+            }
+            if (content) CFRelease(content);
+        }
+        IOObjectRelease(entry);
+    }
+    IOObjectRelease(it);
+    return best_base;
+}
+
+static int submit_warm_ranges(io_service_t svc, const struct hot_range *ranges, size_t n) {
+    if (n == 0) return 0;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)ranges, (CFIndex)(n * sizeof(*ranges)));
+    if (!data) return -1;
+    const void *keys[1] = { CFSTR("WakePinWarm") };
+    const void *vals[1] = { data };
+    CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    CFRelease(data);
+    if (!dict) return -1;
+    kern_return_t kr = IORegistryEntrySetCFProperties(svc, dict);
+    CFRelease(dict);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "erhai-wake-warm: setProperties failed: 0x%x\n", kr);
+        return -1;
+    }
+    return 1;
+}
+
+static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
+                                 struct hot_range *out, size_t *out_n,
+                                 size_t *out_bytes, int *logged) {
+#ifdef F_LOG2PHYS_EXT
+    if (*out_n >= kL2pMaxRanges || *out_bytes >= kL2pMaxBytes) return;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (st.st_flags & UF_COMPRESSED) != 0) {
+        close(fd);
+        return;
+    }
+    uint64_t fsize = (uint64_t)st.st_size;
+    if (fsize > kCritPinMaxFile) fsize = kCritPinMaxFile;
+    uint64_t off = 0;
+    while (off < fsize && *out_n < kL2pMaxRanges && *out_bytes < kL2pMaxBytes) {
+        uint64_t rem = fsize - off;
+        if (rem > kL2pSliceBytes) rem = kL2pSliceBytes;
+        struct log2phys l2p;
+        memset(&l2p, 0, sizeof(l2p));
+        l2p.l2p_flags = 0;
+        l2p.l2p_devoffset = (off_t)off;
+        l2p.l2p_contigbytes = (off_t)rem;
+        if (fcntl(fd, F_LOG2PHYS_EXT, &l2p) != 0 || l2p.l2p_devoffset < 0 || l2p.l2p_contigbytes <= 0) {
+            break;
+        }
+        uint64_t phys_off = (uint64_t)l2p.l2p_devoffset;
+        uint64_t len = (uint64_t)l2p.l2p_contigbytes;
+        if (len > kL2pSliceBytes) len = kL2pSliceBytes;
+        if (len > fsize - off) len = fsize - off;
+        uint64_t abs_byte = apfs_base + phys_off;
+        if (abs_byte >= apfs_base && (abs_byte % kCachePageBytes) == 0 && len >= kCachePageBytes) {
+            uint64_t aligned_len = (len / kCachePageBytes) * kCachePageBytes;
+            if (*out_bytes + aligned_len > kL2pMaxBytes) {
+                aligned_len = ((kL2pMaxBytes - *out_bytes) / kCachePageBytes) * kCachePageBytes;
+            }
+            if (aligned_len >= kCachePageBytes) {
+                out[*out_n].block = abs_byte / kSectorBytes;
+                out[*out_n].count = (uint32_t)(aligned_len / kSectorBytes);
+                out[*out_n].pad = 0;
+                if (*logged < 3) {
+                    fprintf(stderr, "erhai-wake-warm: l2p sample %s devOff=%llu -> lba=%llu+%u\n",
+                            path, (unsigned long long)phys_off,
+                            (unsigned long long)out[*out_n].block, out[*out_n].count);
+                    ++(*logged);
+                }
+                ++(*out_n);
+                *out_bytes += (size_t)aligned_len;
+            }
+        }
+        off += len;
+        if ((off % kCachePageBytes) != 0) off = ((off / kCachePageBytes) + 1u) * kCachePageBytes;
+    }
+    close(fd);
+#else
+    (void)path; (void)apfs_base; (void)out; (void)out_n; (void)out_bytes; (void)logged;
+#endif
+}
+
+static void warm_critical_l2p(io_service_t svc) {
+    uint64_t apfs_base = find_apfs_base_bytes(svc);
+    if (apfs_base == 0) {
+        fprintf(stderr, "erhai-wake-warm: Apple_APFS Base unavailable; skipping F_LOG2PHYS_EXT warm\n");
+        fflush(stderr);
+        return;
+    }
+    struct hot_range *ranges = (struct hot_range *)calloc(kL2pMaxRanges, sizeof(*ranges));
+    if (!ranges) return;
+    size_t n = 0, bytes = 0;
+    int logged = 0;
+    for (size_t i = 0; i < sizeof(kCriticalFiles) / sizeof(kCriticalFiles[0]); ++i) {
+        collect_l2p_for_path(kCriticalFiles[i].path, apfs_base, ranges, &n, &bytes, &logged);
+    }
+    glob_t g;
+    memset(&g, 0, sizeof(g));
+    if (glob("/Users/*/Library/Keychains/login.keychain-db", 0, NULL, &g) == 0) {
+        for (size_t i = 0; i < g.gl_pathc; ++i) {
+            collect_l2p_for_path(g.gl_pathv[i], apfs_base, ranges, &n, &bytes, &logged);
+        }
+        globfree(&g);
+    }
+    if (n > 0 && submit_warm_ranges(svc, ranges, n) > 0) {
+        fprintf(stderr, "erhai-wake-warm: l2p-warmed %zu range(s) (%zu KiB, apfsBase=%llu)\n",
+                n, bytes / 1024u, (unsigned long long)apfs_base);
+    } else {
+        fprintf(stderr, "erhai-wake-warm: l2p-warmed 0 ranges (apfsBase=%llu)\n",
+                (unsigned long long)apfs_base);
+    }
+    fflush(stderr);
+    free(ranges);
 }
 
 static uint64_t read_hot_gen(io_service_t svc) {
@@ -103,67 +565,105 @@ static uint64_t read_hot_gen(io_service_t svc) {
     return gen;
 }
 
-static int warm_from_file(io_service_t svc, const char *path) {
+static int read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int write_exact(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t wrote = 0;
+    while (wrote < len) {
+        ssize_t n = write(fd, p + wrote, len - wrote);
+        if (n <= 0) return -1;
+        wrote += (size_t)n;
+    }
+    return 0;
+}
+
+static int warm_from_file(io_service_t svc, const char *path,
+                          const char os_build[32], const uint8_t vol_uuid[16]) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > kMaxBytes || (st.st_size % 16) != 0) {
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(struct hot_file_header)) {
+        close(fd);
+        fprintf(stderr, "erhai-wake-warm: discarding legacy/invalid hot file (%lld B)\n",
+                (long long)st.st_size);
+        fflush(stderr);
+        return 0;
+    }
+    struct hot_file_header hdr;
+    if (read_exact(fd, &hdr, sizeof(hdr)) != 0 ||
+        hdr.magic != kStateMagic || hdr.version != kStateVersion ||
+        hdr.range_count == 0 || hdr.range_count > kMaxRanges) {
+        close(fd);
+        fprintf(stderr, "erhai-wake-warm: discarding unrecognized hot file header\n");
+        fflush(stderr);
+        return 0;
+    }
+    size_t payload_len = (size_t)hdr.range_count * sizeof(struct hot_range);
+    if ((size_t)st.st_size != sizeof(hdr) + payload_len) {
         close(fd);
         return -1;
     }
-    size_t len = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(len);
-    if (!buf) { close(fd); return -1; }
-    size_t got = 0;
-    while (got < len) {
-        ssize_t n = read(fd, buf + got, len - got);
-        if (n <= 0) { free(buf); close(fd); return -1; }
-        got += (size_t)n;
+    if (memcmp(hdr.os_build, os_build, 32) != 0 || memcmp(hdr.vol_uuid, vol_uuid, 16) != 0) {
+        close(fd);
+        fprintf(stderr, "erhai-wake-warm: OS build or volume UUID changed (file=%.31s cur=%.31s); discarding stale LBAs\n",
+                hdr.os_build, os_build);
+        fflush(stderr);
+        return 0;
     }
-    close(fd);
-
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)len);
-    free(buf);
-    if (!data) return -1;
-    const void *keys[1] = { CFSTR("WakePinWarm") };
-    const void *vals[1] = { data };
-    CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
-                                              &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks);
-    CFRelease(data);
-    if (!dict) return -1;
-    kern_return_t kr = IORegistryEntrySetCFProperties(svc, dict);
-    CFRelease(dict);
-    if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "erhai-wake-warm: setProperties failed: 0x%x\n", kr);
+    struct hot_range *buf = (struct hot_range *)malloc(payload_len);
+    if (!buf) { close(fd); return -1; }
+    if (read_exact(fd, buf, payload_len) != 0) {
+        free(buf);
+        close(fd);
         return -1;
     }
-    fprintf(stderr, "erhai-wake-warm: warmed %zu ranges (%zu B)\n", len / 16u, len);
-    fflush(stderr);
-    return 1;
+    close(fd);
+    int rc = submit_warm_ranges(svc, buf, hdr.range_count);
+    free(buf);
+    if (rc > 0) {
+        fprintf(stderr, "erhai-wake-warm: warmed %u ranges (%zu B, build=%.31s)\n",
+                hdr.range_count, payload_len, os_build);
+        fflush(stderr);
+    }
+    return rc;
 }
 
-static int save_to_file(io_service_t svc, const char *path, const char *tmp_path) {
+static int save_to_file(io_service_t svc, const char *path, const char *tmp_path,
+                        const char os_build[32], const uint8_t vol_uuid[16]) {
     CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("WakeHotRanges"), kCFAllocatorDefault, 0);
     if (!prop) return 0;
     int rc = 0;
     if (CFGetTypeID(prop) == CFDataGetTypeID()) {
         CFDataRef data = (CFDataRef)prop;
         CFIndex len = CFDataGetLength(data);
-        if (len > 0 && (size_t)len <= kMaxBytes && (len % 16) == 0) {
-            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (len > 0 && (size_t)len <= kMaxPayloadBytes && (len % 16) == 0) {
+            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd >= 0) {
+                struct hot_file_header hdr;
+                memset(&hdr, 0, sizeof(hdr));
+                hdr.magic = kStateMagic;
+                hdr.version = kStateVersion;
+                memcpy(hdr.os_build, os_build, 32);
+                memcpy(hdr.vol_uuid, vol_uuid, 16);
+                hdr.range_count = (uint32_t)(len / 16);
                 const uint8_t *ptr = CFDataGetBytePtr(data);
-                size_t wrote = 0;
-                while (wrote < (size_t)len) {
-                    ssize_t n = write(fd, ptr + wrote, (size_t)len - wrote);
-                    if (n <= 0) break;
-                    wrote += (size_t)n;
-                }
-                if (wrote == (size_t)len && fsync(fd) == 0) {
+                if (write_exact(fd, &hdr, sizeof(hdr)) == 0 &&
+                    write_exact(fd, ptr, (size_t)len) == 0 &&
+                    fsync(fd) == 0) {
                     close(fd);
                     if (rename(tmp_path, path) == 0) {
-                        fprintf(stderr, "erhai-wake-warm: saved %ld ranges (%ld B)\n", (long)(len / 16), (long)len);
+                        fprintf(stderr, "erhai-wake-warm: saved %u ranges (%ld B, build=%.31s)\n",
+                                hdr.range_count, (long)len, os_build);
                         fflush(stderr);
                         rc = 1;
                     } else {
@@ -183,36 +683,77 @@ static int save_to_file(io_service_t svc, const char *path, const char *tmp_path
 int main(int argc, char **argv) {
     int do_warm_only = (argc == 2 && strcmp(argv[1], "--warm") == 0);
     int do_save_only = (argc == 2 && strcmp(argv[1], "--save") == 0);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps >= 4096 && (ps & (ps - 1)) == 0) g_page_size = (size_t)ps;
+    char os_build[32];
+    uint8_t vol_uuid[16];
+    get_os_build(os_build);
+    get_root_vol_uuid(vol_uuid);
+
     io_service_t svc = find_proxy(do_save_only ? 5 : 30);
     if (svc == MACH_PORT_NULL) {
         return 0;
     }
     if (do_save_only) {
-        int rc = save_to_file(svc, kStatePath, kStateTmp);
+        int rc = save_to_file(svc, kStatePath, kStateTmp, os_build, vol_uuid);
         IOObjectRelease(svc);
         return rc >= 0 ? 0 : 1;
     }
-    (void)warm_from_file(svc, kStatePath);
-    warm_critical_files();
+    (void)warm_from_file(svc, kStatePath, os_build, vol_uuid);
+    warm_critical_l2p(svc);
     if (do_warm_only) {
         IOObjectRelease(svc);
         return 0;
     }
+
+    raise_memlock_limit();
+    int kq = kqueue();
+    pin_critical_files(kq);
+    lock_active_dyld_pages();
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop_signal;
     sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_resample_signal;
+    (void)sigaction(SIGUSR1, &sa, NULL);
+
     uint64_t last_gen = read_hot_gen(svc);
+    int ticks = 0;
     while (!g_stop) {
-        sleep(20);
+        struct kevent ev;
+        struct timespec ts = { 20, 0 };
+        int nev = (kq >= 0) ? kevent(kq, NULL, 0, &ev, 1, &ts) : (sleep(20), 0);
+        if (nev > 0 && ev.filter == EVFILT_VNODE) {
+            size_t idx = (size_t)(uintptr_t)ev.udata;
+            if (idx < g_pin_count && g_pins[idx].watch_vnode) {
+                (void)pin_entry_open_and_lock(&g_pins[idx], kq, idx);
+                fprintf(stderr, "erhai-wake-warm: reloaded modified pinned file %s\n", g_pins[idx].path);
+                fflush(stderr);
+            }
+            continue;
+        }
+        if (g_resample) {
+            g_resample = 0;
+            lock_active_dyld_pages();
+        }
+        ++ticks;
+        /* Sample newly touched dyld pages once more ~60 s after launch. */
+        if (ticks == 3 && g_dyld_bytes < kDyldPinCapBytes) {
+            lock_active_dyld_pages();
+        }
         uint64_t gen = read_hot_gen(svc);
         if (gen > last_gen) {
-            if (save_to_file(svc, kStatePath, kStateTmp) > 0) last_gen = gen;
+            if (save_to_file(svc, kStatePath, kStateTmp, os_build, vol_uuid) > 0) last_gen = gen;
         }
     }
-    (void)save_to_file(svc, kStatePath, kStateTmp);
+    if (read_hot_gen(svc) > last_gen) {
+        (void)save_to_file(svc, kStatePath, kStateTmp, os_build, vol_uuid);
+    }
+    release_all_pins();
+    if (kq >= 0) close(kq);
     IOObjectRelease(svc);
     return 0;
 }

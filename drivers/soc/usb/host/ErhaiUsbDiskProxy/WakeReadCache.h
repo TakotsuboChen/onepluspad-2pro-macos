@@ -2,15 +2,14 @@
 // Portable two-tier 4-way set-associative clean read-only wake block cache for
 // ErhaiUsbDiskProxy. No IOKit dependencies; host-tested.
 //
-// Architecture (v5):
+// Architecture (v6):
 //   - PinPool (64 MiB std / 128 MiB >=10 GiB RAM, 4-way): strictly reserved for wake-hot
 //     pages (touched during a wake window or loaded via root-only WakePinWarm).
 //     Normal Online reads/writes can NEVER evict PinPool slots.
-//   - SmallLruPool (512 MiB std / 2048 MiB >=10 GiB RAM, 4-way): caches non-hot Online reads
-//     <= 128 KiB (and +/-128 KiB neighbor prefetches around hot ranges) so boot working sets
-//     (dyld shared cache, loginwindow, keychains, PAM) stay resident without sequential video
-//     or append-log streams thrashing metadata pages.
-//   - WritePool (64 MiB std / 256 MiB >=10 GiB RAM, 4-way): write-through caches clean completed
+//   - SmallLruPool (256 MiB std / 256 MiB >=10 GiB RAM, 4-way): caches non-hot Online reads
+//     <= 128 KiB (and +/-128 KiB neighbor prefetches around hot ranges) while leaving RAM
+//     free for macOS's own UBC instead of double-buffering gigabytes of wired memory.
+//   - WritePool (64 MiB std / 128 MiB >=10 GiB RAM, 4-way): write-through caches clean completed
 //     Online writes <= 256 KiB (hot pages write-through directly into PinPool) so
 //     freshly written APFS metadata, logs, and shifted blocks survive VBUS-cut sleep
 //     without evicting PinPool or SmallLruPool.
@@ -42,12 +41,12 @@ constexpr uint32_t kCacheMaxReadSectors = kCacheMaxReadPages * kCacheSectorsPerP
 constexpr uint32_t kSmallLruMaxSectors = 256u;             // 128 KiB max non-hot Online fill
 constexpr uint32_t kCacheChunkPages = 256u;                // 1 MiB per allocation chunk
 constexpr uint32_t kStdPinNumChunks = 64u;                 // 64 MiB PinPool (< 10 GiB RAM)
-constexpr uint32_t kStdLruNumChunks = 512u;                // 512 MiB SmallLruPool (< 10 GiB RAM)
+constexpr uint32_t kStdLruNumChunks = 256u;                // 256 MiB SmallLruPool (< 10 GiB RAM)
 constexpr uint32_t kStdWriteNumChunks = 64u;               // 64 MiB WritePool (< 10 GiB RAM)
 constexpr uint32_t kLgPinNumChunks = 128u;                 // 128 MiB PinPool (>= 10 GiB RAM)
-constexpr uint32_t kLgLruNumChunks = 2048u;                // 2048 MiB SmallLruPool (>= 10 GiB RAM)
-constexpr uint32_t kLgWriteNumChunks = 256u;               // 256 MiB WritePool (>= 10 GiB RAM)
-constexpr uint32_t kMaxCacheNumChunks = kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks;  // 2432 MiB max
+constexpr uint32_t kLgLruNumChunks = 256u;                 // 256 MiB SmallLruPool (>= 10 GiB RAM)
+constexpr uint32_t kLgWriteNumChunks = 128u;               // 128 MiB WritePool (>= 10 GiB RAM)
+constexpr uint32_t kMaxCacheNumChunks = kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks;  // 512 MiB max
 constexpr uint32_t kCacheWays = 4u;
 constexpr uint32_t kWakeNeighborSectors = 256u;            // +/-128 KiB neighbor read-ahead into SmallLruPool
 constexpr uint32_t kWakeHotCap = 65536u;                   // 512 KiB open-addressed hash set
@@ -55,6 +54,7 @@ constexpr uint32_t kWakeHotMaxEntries = 32768u;            // <= 50% load factor
 constexpr uint32_t kWakeHotMaxRanges = 4096u;              // <= 64 KiB serialized property
 constexpr uint64_t kWakeHotEmpty = UINT64_MAX;
 constexpr uint32_t kWakeLogCap = 64u;
+constexpr uint32_t kWakeMissLogCap = 64u;
 
 static_assert((kWakeHotCap & (kWakeHotCap - 1u)) == 0, "kWakeHotCap must be power of two");
 
@@ -217,7 +217,10 @@ public:
     uint64_t fills = 0;
     uint64_t pinFills = 0;
     uint64_t writeFills = 0;
-    uint64_t bulkSkips = 0;
+    uint64_t bulkSkips = 0;        // 4 KiB pages skipped by SmallLruPool (> 128 KiB non-hot reads)
+    uint64_t bulkSkipReads = 0;    // count of > 128 KiB non-hot reads skipped by SmallLruPool
+    uint64_t over256kReads = 0;    // count of > 256 KiB reads bypassed entirely
+    uint64_t writeSkips = 0;       // count of writes bypassed by WritePool (> 256 KiB or unaligned)
     uint64_t invals = 0;
     uint64_t epochSkips = 0;
     uint64_t hits = 0;
@@ -235,7 +238,9 @@ public:
     uint64_t preRefillPages = 0;
 
     WakeOpRec wakeLog[kWakeLogCap] = {};
+    WakeOpRec missLog[kWakeMissLogCap] = {};
     uint32_t wakeLogCount = 0;
+    uint32_t missLogCount = 0;
     uint32_t wakeHits = 0;
     uint32_t wakeMisses = 0;
     uint32_t wakeWritesCur = 0;
@@ -289,6 +294,7 @@ public:
 
     void beginWakeWindow() {
         wakeLogCount = 0;
+        missLogCount = 0;
         wakeHits = 0;
         wakeMisses = 0;
         wakeWritesCur = 0;
@@ -383,6 +389,12 @@ public:
             r.block = block;
             r.count = count > 0xffffffffull ? 0xffffffffu : uint32_t(count);
         }
+        if ((kind == 'M' || kind == 'U') && missLogCount < kWakeMissLogCap) {
+            WakeOpRec &r = missLog[missLogCount++];
+            r.kind = kind;
+            r.block = block;
+            r.count = count > 0xffffffffull ? 0xffffffffu : uint32_t(count);
+        }
     }
 
     bool isPinSlot(int32_t slotIdx) const {
@@ -437,7 +449,8 @@ public:
 
     // Reserve a slot for filling `pageIdx` under `startEpoch`.
     // Hot pages always enter PinPool; non-hot Online reads enter SmallLruPool only if <= 128 KiB.
-    int32_t beginFill(uint64_t pageIdx, uint64_t countSectors, uint64_t startEpoch, bool forceHot = false) {
+    int32_t beginFill(uint64_t pageIdx, uint64_t countSectors, uint64_t startEpoch,
+                      bool forceHot = false, bool *outBulkSkip = nullptr) {
         if (!slots || pinSlots == 0 || startEpoch != writeEpoch) {
             ++epochSkips;
             return -1;
@@ -448,6 +461,7 @@ public:
         if (!lruEnabled) return -1;
         if (countSectors > kSmallLruMaxSectors) {
             ++bulkSkips;
+            if (outBulkSkip) *outBulkSkip = true;
             return -1;
         }
         return reserveInPool(pinSlots, lruSetIndex(pageIdx), pageIdx, startEpoch);
@@ -560,7 +574,9 @@ public:
         const uint64_t endSector = block + count;
         const bool wrap = endSector < block;
         const uint64_t lastPage = wrap ? firstPage + totalSlots : (endSector - 1ull) / kCacheSectorsPerPage;
-        if (wrap || lastPage - firstPage >= (pinSets / 2u)) {
+        const uint32_t activePools = 1u + (lruEnabled ? 1u : 0u) + (writeEnabled ? 1u : 0u);
+        const uint64_t fullWipePages = totalSlots / (kCacheWays * activePools);
+        if (wrap || lastPage - firstPage >= fullWipePages) {
             for (uint32_t i = 0; i < totalSlots; ++i) {
                 invalidateSlot(slots[i], int32_t(i));
             }

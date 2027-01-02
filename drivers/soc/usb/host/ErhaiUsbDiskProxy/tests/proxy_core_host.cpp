@@ -142,8 +142,10 @@ int main() {
     assert(!pm.onUnexpectedDisconnect());
     assert(!pm.isReadyForVbusCut());
 
-    // WakeReadCache v5 tests (dynamic power-of-2 pool sizing: std 64+512+64, large 128+2048+256).
+    // WakeReadCache v6 tests (slimmed pools: std 64+256+64 = 384 MiB, large 128+256+128 = 512 MiB).
     const uint32_t testPinC = kStdPinNumChunks, testLruC = kStdLruNumChunks, testWrC = kStdWriteNumChunks;
+    assert(testPinC == 64u && testLruC == 256u && testWrC == 64u);
+    assert(kLgPinNumChunks == 128u && kLgLruNumChunks == 256u && kLgWriteNumChunks == 128u && kMaxCacheNumChunks == 512u);
     const uint32_t testTotalSlots = (testPinC + testLruC + testWrC) * kCacheChunkPages;
     std::vector<CacheSlot> table(testTotalSlots);
     std::vector<uint64_t> hotTable(kWakeHotCap);
@@ -171,7 +173,8 @@ int main() {
 
     // Bulk non-hot Online read (> 128 KiB) is skipped by SmallLruPool; <= 128 KiB is admitted.
     uint64_t ep = c.writeEpoch;
-    assert(c.beginFill(500, 512, ep) < 0 && c.bulkSkips == 1);
+    bool bulkFlag = false;
+    assert(c.beginFill(500, 512, ep, false, &bulkFlag) < 0 && c.bulkSkips == 1 && bulkFlag);
     int32_t s72k = c.beginFill(499, 144, ep);  // 72 KiB (e.g. login.keychain-db)
     assert(s72k >= 0 && !c.isPinSlot(s72k) && !c.isWriteSlot(s72k));
     assert(c.finishFill(s72k, 499, ep, true));
@@ -365,14 +368,27 @@ int main() {
     assert(c.finishWriteThrough(wHot, bulkWritePage + 512, tokHot, true));
     assert(c.lookupAllPinOnly(bulkWriteBlock + 4096, 8));
 
-    // Large-RAM tier (128+2048+256 MiB) geometry & lookup verification.
+    // 16 MiB + 4 KiB write must NOT full-wipe the 384 MiB pool (threshold is totalSlots/12 = 8192 pages = 32 MiB).
+    {
+        c.resetAll();
+        const uint64_t rep = c.writeEpoch;
+        int32_t keepSlot = c.beginFill(900000, 8, rep, true);
+        assert(keepSlot >= 0 && c.finishFill(keepSlot, 900000, rep, true));
+        c.invalidateRange(100000 * 8, (4096u + 1u) * kCacheSectorsPerPage);
+        assert(c.lookupAllPinOnly(900000 * 8, 8));
+        // Over-threshold write (> 32 MiB) MUST invalidate all pools cleanly.
+        c.invalidateRange(100000 * 8, (8192u + 8u) * kCacheSectorsPerPage);
+        assert(c.pinValid == 0 && c.lruValid == 0 && c.writeValid == 0);
+    }
+
+    // Large-RAM tier (128+256+128 = 512 MiB) geometry & lookup verification.
     {
         const uint32_t lgSlots = (kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks) * kCacheChunkPages;
         std::vector<CacheSlot> lgTable(lgSlots);
         std::vector<uint64_t> lgHot(kWakeHotCap);
         WakeReadCacheMeta lg;
         lg.attach(lgTable.data(), lgHot.data(), kLgPinNumChunks, kLgLruNumChunks, kLgWriteNumChunks);
-        assert(lg.pinSlots == 32768u && lg.lruSlots == 524288u && lg.writeSlots == 65536u && lg.totalSlots == lgSlots);
+        assert(lg.pinSlots == 32768u && lg.lruSlots == 65536u && lg.writeSlots == 32768u && lg.totalSlots == lgSlots);
         const uint64_t lep = lg.writeEpoch;
         int32_t ls = lg.beginFill(777, 144, lep);
         assert(ls >= 0 && !lg.isPinSlot(ls) && !lg.isWriteSlot(ls) && lg.finishFill(ls, 777, lep, true));
@@ -382,18 +398,24 @@ int main() {
         assert(lw >= 0 && lg.isWriteSlot(lw) && lg.finishWriteThrough(lw, 778, ltok, true));
         assert(lg.lookupAll(777 * 8, 16, slots, nPages) && nPages == 2);
         lg.unpinSlots(slots, nPages);
+        // 32 MiB write on 512 MiB pool (threshold 10922 pages = 42.6 MiB) must NOT wipe unrelated page 777.
+        lg.invalidateRange(500000 * 8, 8192u * kCacheSectorsPerPage);
+        assert(lg.lookupAll(777 * 8, 16, slots, nPages) && nPages == 2);
+        lg.unpinSlots(slots, nPages);
     }
 
-    // Wake op log & reset.
+    // Wake op log, dedicated missLog immunity when h+w >= 64, and reset.
     c.beginWakeWindow();
-    c.recordWakeOp('H', 800, 8);
-    c.recordWakeOp('M', 900, 16);
-    c.recordWakeOp('W', 1000, 8);
-    c.recordWakeOp('U', 1200, 600);
-    assert(c.wakeHits == 1 && c.wakeMisses == 1 && c.wakeWritesCur == 1 && c.wakeUncachedCur == 1);
-    assert(c.wakeLogCount == 4 && c.wakeHitBytes == 4096);
+    for (uint32_t i = 0; i < 64u; ++i) c.recordWakeOp('H', 800 + i * 8, 8);
+    c.recordWakeOp('M', 9000, 16);
+    c.recordWakeOp('W', 10000, 8);
+    c.recordWakeOp('U', 12000, 600);
+    assert(c.wakeHits == 64 && c.wakeMisses == 1 && c.wakeWritesCur == 1 && c.wakeUncachedCur == 1);
+    assert(c.wakeLogCount == kWakeLogCap);
+    assert(c.missLogCount == 2 && c.missLog[0].kind == 'M' && c.missLog[0].block == 9000 &&
+           c.missLog[1].kind == 'U' && c.missLog[1].block == 12000);
     c.beginWakeWindow();
-    assert(c.wakeLogCount == 0 && c.wakeHits == 0 && c.hits == 1);
+    assert(c.wakeLogCount == 0 && c.missLogCount == 0 && c.wakeHits == 0 && c.hits == 64);
 
     puts("PROXY_CORE_HOST_PASS");
     return 0;
