@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Root LaunchDaemon for ErhaiUsbDiskProxy (v6):
+// Root LaunchDaemon for ErhaiUsbDiskProxy (v8):
 //   1. Persists WakeHotRanges across reboots with an OS-build + volume-UUID header
 //      (/var/db/erhai-wake-hot.bin, mode 0600) so OS updates never replay stale LBAs.
 //   2. Maps uncompressed critical wake files via F_LOG2PHYS_EXT (+ dynamic Apple_APFS
 //      partition Base) into WakePinWarm so even cold boot #1 after an update hits PinPool.
 //   3. Pins critical wake files and active dyld_shared_cache 16 KiB pages directly inside
-//      XNU's own UBC using mmap(PROT_READ, MAP_PRIVATE) + mlock() + mincore() (zero double-
-//      buffering, SIP stays on), watching mutable files with kqueue EVFILT_VNODE.
+//      XNU's own UBC using mmap(PROT_READ, MAP_SHARED) + mlock() + mincore() (MAP_SHARED
+//      avoids XNU vm_map_wire_impl()'s private COW shadow copy on MAP_PRIVATE, so zero
+//      double-buffering, SIP stays on), watching mutable files with kqueue EVFILT_VNODE.
 // Exits 0 quietly when ErhaiUsbDiskProxy is not present.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -48,8 +49,8 @@ static const size_t kDyldPass1ShardCap = 4u * 1024u * 1024u;
 static const size_t kDyldPrefaultChunkBytes = 16u * 1024u * 1024u;
 static const size_t kDyldWindowBytes = 64u * 1024u * 1024u;
 static const uint64_t kLargeRamThresholdBytes = 10ull * 1024ull * 1024ull * 1024ull;
-static const uint64_t kWarmAlignSectors = 128u; /* 64 KiB cluster align (idempotent) */
-static const uint64_t kWarmExpandMaxBytes = 32ull * 1024ull * 1024ull;
+static const uint64_t kWarmAlignSectors = 512u; /* 256 KiB cluster align (idempotent) */
+static const uint64_t kWarmExpandMaxBytes = 64ull * 1024ull * 1024ull;
 static const size_t kL2pMaxRanges = 512u;
 static const size_t kL2pMaxBytes = 32u * 1024u * 1024u;
 static const size_t kL2pSliceBytes = 256u * 1024u;
@@ -114,13 +115,18 @@ static const struct {
     { "/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper", 0 },
+    { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Versions/A/Resources/backgroundtaskmanagementd/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd/..namedfork/rsrc", 0 },
     { "/System/Library/Frameworks/Contacts.framework/Support/contactsd/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored/..namedfork/rsrc", 0 },
+    { "/System/Library/Image Capture/Support/icdd/..namedfork/rsrc", 0 },
+    { "/usr/libexec/apfsd/..namedfork/rsrc", 0 },
+    { "/usr/libexec/nesessionmanager/..namedfork/rsrc", 0 },
     { "/usr/libexec/remindd/..namedfork/rsrc", 0 },
     { "/usr/sbin/securityd", 0 },
     { "/usr/libexec/securityd_system", 0 },
@@ -236,7 +242,7 @@ static int pin_entry_open_and_lock(struct pin_entry *e, int kq, uintptr_t idx) {
     if ((size_t)st.st_size > kCritPinMaxFile) return 0;
     size_t map_len = round_up_page((size_t)st.st_size);
     if (g_pin_bytes + map_len > kCritPinCapBytes) return 0;
-    void *addr = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    void *addr = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
     if (addr == MAP_FAILED) return 0;
     if (mlock(addr, map_len) != 0) {
         fprintf(stderr, "erhai-wake-warm: mlock(%s, %zu) failed: %s\n",
@@ -279,7 +285,7 @@ static void pin_critical_files(int kq) {
     for (size_t i = 0; i < g_pin_count; ++i) {
         if (g_pins[i].addr) ++locked;
     }
-    fprintf(stderr, "erhai-wake-warm: mlocked %zu/%zu critical file(s) (%zu KiB in UBC)\n",
+    fprintf(stderr, "erhai-wake-warm: mlocked %zu/%zu critical file(s) (%zu KiB in shared UBC)\n",
             locked, g_pin_count, g_pin_bytes / 1024u);
     fflush(stderr);
 }
@@ -316,7 +322,7 @@ static void open_dyld_maps(void) {
                     continue;
                 }
                 size_t len = (size_t)st.st_size;
-                void *addr = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+                void *addr = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
                 close(fd);
                 if (addr == MAP_FAILED) continue;
                 size_t total_pages = (len + g_page_size - 1u) / g_page_size;
@@ -382,6 +388,9 @@ static size_t prefault_and_lock_dylddata(size_t cap) {
                 fprintf(stderr, "erhai-wake-warm: dylddata mlock stopped at %zu MiB: %s\n",
                         g_dyld_bytes / (1024u * 1024u), strerror(errno));
                 stop = 1;
+            } else {
+                fprintf(stderr, "erhai-wake-warm: dylddata mlock chunk failed at off=%zu: %s\n",
+                        off, strerror(errno));
             }
             usleep(5000);
         }
