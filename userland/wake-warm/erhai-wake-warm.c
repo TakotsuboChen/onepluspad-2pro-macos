@@ -34,8 +34,10 @@ static const uint32_t kStateMagic = 0x57485245u; /* "ERHW" */
 static const uint32_t kStateVersion = 2u;
 static const size_t kMaxRanges = 4096u;
 static const size_t kMaxPayloadBytes = kMaxRanges * 16u;
-static const size_t kMaxPins = 32u;
-static const size_t kMaxDyldMaps = 16u;
+enum {
+    kMaxPins = 32,
+    kMaxDyldMaps = 16,
+};
 static const size_t kCritPinMaxFile = 16u * 1024u * 1024u;
 static const size_t kCritPinCapBytes = 64u * 1024u * 1024u;
 static const size_t kDyldPinCapBytes = 192u * 1024u * 1024u;
