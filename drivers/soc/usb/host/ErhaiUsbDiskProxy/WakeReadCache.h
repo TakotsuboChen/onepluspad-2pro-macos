@@ -2,11 +2,11 @@
 // Portable two-tier 4-way set-associative clean read-only wake block cache for
 // ErhaiUsbDiskProxy. No IOKit dependencies; host-tested.
 //
-// Architecture (v7):
-//   - PinPool (64 MiB std / 128 MiB >=10 GiB RAM, full-associative O(1) via 65536-entry
+// Architecture (v8):
+//   - PinPool (64 MiB std / 512 MiB >=10 GiB RAM, full-associative O(1) via 262144-entry
 //     backward-shift hash index + clock eviction): strictly reserved for wake-hot pages
 //     (touched during a wake window or loaded via root-only WakePinWarm). Zero set-conflict
-//     evictions up to 100% capacity (32768 unique 4 KiB pages on >=10 GiB RAM).
+//     evictions up to 100% capacity (131072 unique 4 KiB pages on >=10 GiB RAM).
 //     Normal Online reads/writes can NEVER evict PinPool slots.
 //   - SmallLruPool (256 MiB std / 256 MiB >=10 GiB RAM, 4-way): caches non-hot Online reads
 //     <= 128 KiB (and +/-128 KiB neighbor prefetches around hot ranges) while leaving RAM
@@ -15,7 +15,7 @@
 //     Online writes <= 256 KiB (hot pages write-through directly into PinPool) so
 //     freshly written APFS metadata, logs, and shifted blocks survive VBUS-cut sleep
 //     without evicting PinPool or SmallLruPool.
-//   - WakeHotSet (65536 open-addressed slots, max 32768 unique pages): remembers
+//   - WakeHotSet (262144 open-addressed slots, max 131072 unique pages): remembers
 //     every wake-hot pageIdx even across write invalidations so the next read/write
 //     refills it directly back into PinPool.
 //
@@ -45,16 +45,16 @@ constexpr uint32_t kCacheChunkPages = 256u;                // 1 MiB per allocati
 constexpr uint32_t kStdPinNumChunks = 64u;                 // 64 MiB PinPool (< 10 GiB RAM)
 constexpr uint32_t kStdLruNumChunks = 256u;                // 256 MiB SmallLruPool (< 10 GiB RAM)
 constexpr uint32_t kStdWriteNumChunks = 64u;               // 64 MiB WritePool (< 10 GiB RAM)
-constexpr uint32_t kLgPinNumChunks = 128u;                 // 128 MiB PinPool (>= 10 GiB RAM)
+constexpr uint32_t kLgPinNumChunks = 512u;                 // 512 MiB PinPool (>= 10 GiB RAM)
 constexpr uint32_t kLgLruNumChunks = 256u;                 // 256 MiB SmallLruPool (>= 10 GiB RAM)
 constexpr uint32_t kLgWriteNumChunks = 128u;               // 128 MiB WritePool (>= 10 GiB RAM)
-constexpr uint32_t kMaxCacheNumChunks = kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks;  // 512 MiB max
+constexpr uint32_t kMaxCacheNumChunks = kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks;  // 896 MiB max
 constexpr uint32_t kCacheWays = 4u;
 constexpr uint32_t kWakeNeighborSectors = 256u;            // +/-128 KiB neighbor read-ahead into SmallLruPool
-constexpr uint32_t kWakeHotCap = 65536u;                   // 512 KiB open-addressed hash set
-constexpr uint32_t kWakeHotMaxEntries = 32768u;            // <= 50% load factor
-constexpr uint32_t kWakeHotMaxRanges = 4096u;              // <= 64 KiB serialized property
-constexpr uint32_t kPinIndexCap = 65536u;                  // 256 KiB backward-shift index (<= 50% load for 32768 PinPool slots)
+constexpr uint32_t kWakeHotCap = 262144u;                  // 2 MiB open-addressed hash set
+constexpr uint32_t kWakeHotMaxEntries = 131072u;           // <= 50% load factor
+constexpr uint32_t kWakeHotMaxRanges = 8192u;              // <= 128 KiB serialized property
+constexpr uint32_t kPinIndexCap = 262144u;                 // 1 MiB backward-shift index (<= 50% load for 131072 PinPool slots)
 constexpr int32_t kPinIdxEmpty = -1;
 constexpr uint64_t kWakeHotEmpty = UINT64_MAX;
 constexpr uint32_t kWakeLogCap = 64u;

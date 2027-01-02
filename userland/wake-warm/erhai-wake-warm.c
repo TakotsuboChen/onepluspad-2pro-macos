@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Root LaunchDaemon for ErhaiUsbDiskProxy (v9):
+// Root LaunchDaemon for ErhaiUsbDiskProxy (v10):
 //   1. Persists WakeHotRanges across reboots with an OS-build + volume-UUID header
 //      (/var/db/erhai-wake-hot.bin, mode 0600) so OS updates never replay stale LBAs.
-//      Sorts, deduplicates, and expands clusters to 256 KiB alignment (112 MiB cap on
-//      >=10 GiB RAM, 56 MiB std) into full-associative PinPool.
+//      Sorts, deduplicates, and expands clusters to 256 KiB alignment (320 MiB cap on
+//      >=10 GiB RAM, 56 MiB std) into 512 MiB full-associative PinPool.
 //   2. Maps critical wake files via F_LOG2PHYS_EXT (+ dynamic Apple_APFS partition Base)
-//      into WakePinWarm so even cold boot #1 after an update hits PinPool.
+//      into WakePinWarm (96 MiB cap) so cold boot #1 after an update hits PinPool —
+//      including APFS ..namedfork/rsrc forks, keychains, and WindowServer/loginwindow
+//      Metal shader caches.
 //   3. Warms critical wake files (including APFS ..namedfork/rsrc forks and System.keychain),
 //      all *.dylddata / *.dyldreadonly shards, and live resident pages across all dyld shared
 //      cache shards (discovered via mincore(), no hardcoded shard numbers) using sequential
@@ -41,27 +43,27 @@ static const char *kStatePath = "/var/db/erhai-wake-hot.bin";
 static const char *kStateTmp  = "/var/db/erhai-wake-hot.bin.tmp";
 static const uint32_t kStateMagic = 0x57485245u; /* "ERHW" */
 static const uint32_t kStateVersion = 2u;
-static const size_t kMaxRanges = 4096u;
+static const size_t kMaxRanges = 8192u;
 static const size_t kMaxPayloadBytes = kMaxRanges * 16u;
 enum {
     kMaxWatches = 64,
 };
 static const size_t kCritWarmMaxFile = 32u * 1024u * 1024u;
-static const size_t kCritWarmCapBytes = 160u * 1024u * 1024u;
+static const size_t kCritWarmCapBytes = 256u * 1024u * 1024u;
 static const size_t kDyldDataWarmLgBytes = 896u * 1024u * 1024u;   /* covers .dylddata (575M) + .dyldreadonly (180M) */
 static const size_t kDyldDataWarmStdBytes = 256u * 1024u * 1024u;
-static const size_t kDyldActiveWarmLgBytes = 1536u * 1024u * 1024u; /* mincore()-resident pages across all 84 dyld shards */
+static const size_t kDyldActiveWarmLgBytes = 3584u * 1024u * 1024u; /* mincore()-resident pages across all 84 dyld shards */
 static const size_t kDyldActiveWarmStdBytes = 256u * 1024u * 1024u;
 static const size_t kDyldChunkMapBytes = 64u * 1024u * 1024u;
 static const size_t kReadBufBytes = 1024u * 1024u;
 static const size_t kYieldStrideBytes = 16u * 1024u * 1024u;
 static const uint64_t kLargeRamThresholdBytes = 10ull * 1024ull * 1024ull * 1024ull;
 static const uint64_t kWarmAlignSectors = 512u; /* 256 KiB cluster align (idempotent) */
-static const uint64_t kWarmExpandLgBytes = 112ull * 1024ull * 1024ull;
+static const uint64_t kWarmExpandLgBytes = 320ull * 1024ull * 1024ull;
 static const uint64_t kWarmExpandStdBytes = 56ull * 1024ull * 1024ull;
 static const uint64_t kWarmMergeMaxSectors = 256u * 8u; /* 1 MiB max merged run */
-static const size_t kL2pMaxRanges = 512u;
-static const size_t kL2pMaxBytes = 16u * 1024u * 1024u;
+static const size_t kL2pMaxRanges = 1536u;
+static const size_t kL2pMaxBytes = 96u * 1024u * 1024u;
 static const size_t kL2pSliceBytes = 256u * 1024u;
 static const uint64_t kSectorBytes = 512u;
 static const uint64_t kCachePageBytes = 4096u;
@@ -100,19 +102,24 @@ static const struct {
     { "/Library/Keychains/System.keychain", 1 },
     { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow", 0 },
     { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/launchservicesd/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/audioaccessoryd/..namedfork/rsrc", 0 },
+    { "/usr/libexec/appleaccountd/..namedfork/rsrc", 0 },
+    { "/usr/sbin/systemstats/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", 0 },
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent", 0 },
     { "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent/..namedfork/rsrc", 0 },
-    { "/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer/..namedfork/rsrc", 0 },
-    { "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder/..namedfork/rsrc", 0 },
-    { "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter/..namedfork/rsrc", 0 },
-    { "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager/..namedfork/rsrc", 0 },
-    { "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/AquaAppearanceHelper.app/Contents/MacOS/AquaAppearanceHelper/..namedfork/rsrc", 0 },
+    { "/System/Library/PrivateFrameworks/LoginUIKit.framework/Versions/A/Resources/Assets.car", 0 },
+    { "/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Versions/A/Resources/backgroundtaskmanagementd/..namedfork/rsrc", 0 },
     { "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd/..namedfork/rsrc", 0 },
     { "/System/Library/Frameworks/Contacts.framework/Support/contactsd/..namedfork/rsrc", 0 },
@@ -125,10 +132,29 @@ static const struct {
     { "/usr/libexec/airportd/..namedfork/rsrc", 0 },
     { "/usr/libexec/configd/..namedfork/rsrc", 0 },
     { "/usr/libexec/remindd/..namedfork/rsrc", 0 },
+    { "/usr/libexec/searchpartyuseragent/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", 0 },
+    { "/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/DarkAqua.car", 0 },
+    { "/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car", 0 },
+    { "/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/DarkGraphite.car", 0 },
+    { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/CursorAsset", 0 },
+    { "/System/Library/Extensions/TurnipMetal.bundle/Contents/MacOS/TurnipMetal", 0 },
     { "/usr/sbin/securityd", 0 },
     { "/usr/libexec/securityd_system", 0 },
     { "/usr/lib/dyld", 0 },
     { "/usr/lib/dyld/..namedfork/rsrc", 0 },
+};
+
+static const struct {
+    const char *pattern;
+    int watch_vnode;
+} kCriticalGlobs[] = {
+    { "/Users/*/Library/Keychains/login.keychain-db", 1 },
+    { "/Users/*/Library/Keychains/*/keychain-2.db", 1 },
+    { "/private/var/folders/zz/*/C/WindowServer/com.apple.WindowServer/com.apple.metal/*/functions.data", 0 },
+    { "/private/var/folders/zz/*/C/WindowServer/com.apple.WindowServer/com.apple.metal/*/libraries.data", 0 },
+    { "/private/var/folders/*/*/C/com.apple.loginwindow/com.apple.metal/*/libraries.data", 0 },
+    { "/private/var/folders/*/*/C/com.apple.loginwindow/com.apple.metal/*/functions.data", 0 },
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -349,19 +375,22 @@ static void warm_critical_files(int kq, int register_watches, uint8_t *buf, size
         if (ok) ++total_ok;
         total_bytes += got;
     }
-    glob_t g;
-    memset(&g, 0, sizeof(g));
-    if (glob("/Users/*/Library/Keychains/login.keychain-db", 0, NULL, &g) == 0) {
-        for (size_t i = 0; i < g.gl_pathc; ++i) {
-            int ok = 0;
-            size_t rem = (total_bytes < kCritWarmCapBytes) ? (kCritWarmCapBytes - total_bytes) : 0;
-            size_t got = warm_path_and_watch(g.gl_pathv[i], register_watches ? 1 : 0,
-                                             kq, buf, buf_cap, rem, &ok);
-            ++total_seen;
-            if (ok) ++total_ok;
-            total_bytes += got;
+    for (size_t gi = 0; gi < sizeof(kCriticalGlobs) / sizeof(kCriticalGlobs[0]); ++gi) {
+        glob_t g;
+        memset(&g, 0, sizeof(g));
+        if (glob(kCriticalGlobs[gi].pattern, 0, NULL, &g) == 0) {
+            for (size_t i = 0; i < g.gl_pathc; ++i) {
+                int ok = 0;
+                size_t rem = (total_bytes < kCritWarmCapBytes) ? (kCritWarmCapBytes - total_bytes) : 0;
+                size_t got = warm_path_and_watch(g.gl_pathv[i],
+                                                 register_watches ? kCriticalGlobs[gi].watch_vnode : 0,
+                                                 kq, buf, buf_cap, rem, &ok);
+                ++total_seen;
+                if (ok) ++total_ok;
+                total_bytes += got;
+            }
+            globfree(&g);
         }
-        globfree(&g);
     }
     fprintf(stderr, "erhai-wake-warm: active-warmed %zu/%zu critical file(s) (%zu KiB, 0 B dirty, no mlock)\n",
             total_ok, total_seen, total_bytes / 1024u);
@@ -600,16 +629,18 @@ static void warm_critical_l2p(io_service_t svc) {
     if (!ranges) return;
     size_t n = 0, bytes = 0;
     int logged = 0;
+    for (size_t gi = 0; gi < sizeof(kCriticalGlobs) / sizeof(kCriticalGlobs[0]); ++gi) {
+        glob_t g;
+        memset(&g, 0, sizeof(g));
+        if (glob(kCriticalGlobs[gi].pattern, 0, NULL, &g) == 0) {
+            for (size_t i = 0; i < g.gl_pathc; ++i) {
+                collect_l2p_for_path(g.gl_pathv[i], apfs_base, ranges, &n, &bytes, &logged);
+            }
+            globfree(&g);
+        }
+    }
     for (size_t i = 0; i < sizeof(kCriticalFiles) / sizeof(kCriticalFiles[0]); ++i) {
         collect_l2p_for_path(kCriticalFiles[i].path, apfs_base, ranges, &n, &bytes, &logged);
-    }
-    glob_t g;
-    memset(&g, 0, sizeof(g));
-    if (glob("/Users/*/Library/Keychains/login.keychain-db", 0, NULL, &g) == 0) {
-        for (size_t i = 0; i < g.gl_pathc; ++i) {
-            collect_l2p_for_path(g.gl_pathv[i], apfs_base, ranges, &n, &bytes, &logged);
-        }
-        globfree(&g);
     }
     if (n > 0 && submit_warm_ranges(svc, ranges, n) > 0) {
         fprintf(stderr, "erhai-wake-warm: l2p-warmed %zu range(s) (%zu KiB, apfsBase=%llu)\n",
