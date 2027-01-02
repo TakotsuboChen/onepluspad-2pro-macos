@@ -36,11 +36,12 @@ static const size_t kMaxRanges = 4096u;
 static const size_t kMaxPayloadBytes = kMaxRanges * 16u;
 enum {
     kMaxPins = 32,
-    kMaxDyldMaps = 16,
+    kMaxDyldMaps = 128,
 };
-static const size_t kCritPinMaxFile = 16u * 1024u * 1024u;
+static const size_t kCritPinMaxFile = 32u * 1024u * 1024u;
 static const size_t kCritPinCapBytes = 64u * 1024u * 1024u;
 static const size_t kDyldPinCapBytes = 192u * 1024u * 1024u;
+static const size_t kDyldPass1ShardCap = 8u * 1024u * 1024u;
 static const size_t kDyldWindowBytes = 64u * 1024u * 1024u;
 static const size_t kL2pMaxRanges = 512u;
 static const size_t kL2pMaxBytes = 32u * 1024u * 1024u;
@@ -100,8 +101,10 @@ static const struct {
     { "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow/..namedfork/rsrc", 0 },
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", 0 },
     { "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter/..namedfork/rsrc", 0 },
+    { "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent", 0 },
     { "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0 },
     { "/usr/sbin/securityd", 0 },
+    { "/usr/libexec/securityd_system", 0 },
     { "/usr/lib/dyld", 0 },
     { "/usr/lib/dyld/..namedfork/rsrc", 0 },
 };
@@ -251,6 +254,7 @@ static int is_dyld_data_file(const char *path) {
     size_t n = strlen(path);
     if (n > 4 && strcmp(path + n - 4, ".map") == 0) return 0;
     if (n > 6 && strcmp(path + n - 6, ".atlas") == 0) return 0;
+    if (n > 13 && strcmp(path + n - 13, ".dyldlinkedit") == 0) return 0;
     return 1;
 }
 
@@ -275,18 +279,15 @@ static void open_dyld_maps(void) {
                 }
                 size_t len = (size_t)st.st_size;
                 void *addr = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-                if (addr == MAP_FAILED) {
-                    close(fd);
-                    continue;
-                }
+                close(fd);
+                if (addr == MAP_FAILED) continue;
                 size_t total_pages = (len + g_page_size - 1u) / g_page_size;
                 uint8_t *bits = (uint8_t *)calloc((total_pages + 7u) / 8u, 1);
                 if (!bits) {
                     (void)munmap(addr, len);
-                    close(fd);
                     continue;
                 }
-                g_dyld_maps[g_dyld_map_count].fd = fd;
+                g_dyld_maps[g_dyld_map_count].fd = -1;
                 g_dyld_maps[g_dyld_map_count].addr = addr;
                 g_dyld_maps[g_dyld_map_count].map_len = len;
                 g_dyld_maps[g_dyld_map_count].locked_bits = bits;
@@ -299,19 +300,14 @@ static void open_dyld_maps(void) {
     }
 }
 
-static void lock_active_dyld_pages(void) {
-    open_dyld_maps();
-    if (g_dyld_map_count == 0 || g_dyld_bytes >= kDyldPinCapBytes) return;
-    size_t max_vec = kDyldWindowBytes / g_page_size;
-    char *vec = (char *)malloc(max_vec);
-    if (!vec) return;
+static size_t lock_dyld_pass(char *vec, size_t max_vec, int mask, size_t per_shard_cap, int *out_stop) {
     size_t added = 0;
-    int stop = 0;
-    for (size_t mi = 0; mi < g_dyld_map_count && !stop; ++mi) {
+    for (size_t mi = 0; mi < g_dyld_map_count && !(*out_stop); ++mi) {
         uint8_t *base = (uint8_t *)g_dyld_maps[mi].addr;
         uint8_t *bits = g_dyld_maps[mi].locked_bits;
         size_t total = g_dyld_maps[mi].map_len;
-        for (size_t off = 0; off < total && !stop; off += kDyldWindowBytes) {
+        size_t shard_added = 0;
+        for (size_t off = 0; off < total && !(*out_stop) && shard_added < per_shard_cap; off += kDyldWindowBytes) {
             size_t win = total - off;
             if (win > kDyldWindowBytes) win = kDyldWindowBytes;
             size_t npages = (win + g_page_size - 1u) / g_page_size;
@@ -319,9 +315,9 @@ static void lock_active_dyld_pages(void) {
             size_t base_pg = off / g_page_size;
             if (mincore(base + off, win, vec) != 0) continue;
             size_t i = 0;
-            while (i < npages && !stop) {
+            while (i < npages && !(*out_stop) && shard_added < per_shard_cap) {
                 size_t pg_i = base_pg + i;
-                int active = ((vec[i] & (MINCORE_INCORE | MINCORE_REFERENCED_OTHER)) != 0) &&
+                int active = ((vec[i] & mask) != 0) &&
                              ((bits[pg_i >> 3] & (1u << (pg_i & 7u))) == 0);
                 if (!active) {
                     ++i;
@@ -330,7 +326,7 @@ static void lock_active_dyld_pages(void) {
                 size_t j = i + 1u;
                 while (j < npages) {
                     size_t pg_j = base_pg + j;
-                    int next_active = ((vec[j] & (MINCORE_INCORE | MINCORE_REFERENCED_OTHER)) != 0) &&
+                    int next_active = ((vec[j] & mask) != 0) &&
                                       ((bits[pg_j >> 3] & (1u << (pg_j & 7u))) == 0);
                     if (!next_active) break;
                     ++j;
@@ -340,10 +336,12 @@ static void lock_active_dyld_pages(void) {
                 if (run_off + run_len > total) {
                     run_len = total - run_off;
                 }
+                if (shard_added + run_len > per_shard_cap) {
+                    run_len = ((per_shard_cap - shard_added) / g_page_size) * g_page_size;
+                }
                 if (g_dyld_bytes + run_len > kDyldPinCapBytes) {
-                    run_len = kDyldPinCapBytes - g_dyld_bytes;
-                    run_len = (run_len / g_page_size) * g_page_size;
-                    stop = 1;
+                    run_len = ((kDyldPinCapBytes - g_dyld_bytes) / g_page_size) * g_page_size;
+                    *out_stop = 1;
                 }
                 if (run_len > 0) {
                     if (mlock(base + run_off, run_len) == 0) {
@@ -356,16 +354,31 @@ static void lock_active_dyld_pages(void) {
                         }
                         g_dyld_bytes += run_len;
                         added += run_len;
+                        shard_added += run_len;
                     } else if (errno == ENOMEM || errno == EAGAIN || errno == EPERM) {
                         fprintf(stderr, "erhai-wake-warm: dyld mlock stopped at %zu MiB: %s\n",
                                 g_dyld_bytes / (1024u * 1024u), strerror(errno));
-                        stop = 1;
+                        *out_stop = 1;
                     }
                 }
                 i = j;
             }
         }
     }
+    return added;
+}
+
+static void lock_active_dyld_pages(void) {
+    open_dyld_maps();
+    if (g_dyld_map_count == 0 || g_dyld_bytes >= kDyldPinCapBytes) return;
+    size_t max_vec = kDyldWindowBytes / g_page_size;
+    char *vec = (char *)malloc(max_vec);
+    if (!vec) return;
+    size_t added = 0;
+    int stop = 0;
+    added += lock_dyld_pass(vec, max_vec, MINCORE_REFERENCED_OTHER, kDyldPass1ShardCap, &stop);
+    if (!stop) added += lock_dyld_pass(vec, max_vec, MINCORE_REFERENCED_OTHER, kDyldPinCapBytes, &stop);
+    if (!stop) added += lock_dyld_pass(vec, max_vec, MINCORE_INCORE, kDyldPinCapBytes, &stop);
     free(vec);
     fprintf(stderr, "erhai-wake-warm: dyld mincore-mlock +%zu KiB (total %zu MiB across %zu map(s))\n",
             added / 1024u, g_dyld_bytes / (1024u * 1024u), g_dyld_map_count);
@@ -413,14 +426,22 @@ static uint64_t find_apfs_base_bytes(io_service_t proxy) {
     io_registry_entry_t entry = MACH_PORT_NULL;
     while ((entry = IOIteratorNext(it)) != MACH_PORT_NULL) {
         if (IOObjectConformsTo(entry, "IOMedia")) {
+            CFTypeRef wholeProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Whole"), kCFAllocatorDefault, 0);
+            int is_whole = (wholeProp && CFGetTypeID(wholeProp) == CFBooleanGetTypeID() &&
+                            CFBooleanGetValue((CFBooleanRef)wholeProp));
+            if (wholeProp) CFRelease(wholeProp);
             CFTypeRef content = IORegistryEntryCreateCFProperty(entry, CFSTR("Content"), kCFAllocatorDefault, 0);
-            if (content && CFGetTypeID(content) == CFStringGetTypeID() &&
-                CFStringCompare((CFStringRef)content, CFSTR("Apple_APFS"), 0) == kCFCompareEqualTo) {
+            int is_apfs = (!is_whole && content && CFGetTypeID(content) == CFStringGetTypeID() &&
+                           (CFStringCompare((CFStringRef)content, CFSTR("7C3457EF-0000-11AA-AA11-00306543ECAC"),
+                                            kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
+                            CFStringCompare((CFStringRef)content, CFSTR("Apple_APFS"),
+                                            kCFCompareCaseInsensitive) == kCFCompareEqualTo));
+            if (is_apfs) {
                 CFTypeRef baseProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Base"), kCFAllocatorDefault, 0);
                 CFTypeRef sizeProp = IORegistryEntryCreateCFProperty(entry, CFSTR("Size"), kCFAllocatorDefault, 0);
                 int64_t b = 0, s = 0;
                 if (baseProp && CFGetTypeID(baseProp) == CFNumberGetTypeID() &&
-                    CFNumberGetValue((CFNumberRef)baseProp, kCFNumberSInt64Type, &b) && b >= 0) {
+                    CFNumberGetValue((CFNumberRef)baseProp, kCFNumberSInt64Type, &b) && b > 0) {
                     if (sizeProp && CFGetTypeID(sizeProp) == CFNumberGetTypeID()) {
                         (void)CFNumberGetValue((CFNumberRef)sizeProp, kCFNumberSInt64Type, &s);
                     }
