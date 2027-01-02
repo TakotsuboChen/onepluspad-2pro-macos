@@ -142,16 +142,17 @@ int main() {
     assert(!pm.onUnexpectedDisconnect());
     assert(!pm.isReadyForVbusCut());
 
-    // WakeReadCache v6 tests (slimmed pools: std 64+256+64 = 384 MiB, large 128+256+128 = 512 MiB).
+    // WakeReadCache v7 tests (full-associative PinPool + 4-way SmallLruPool & WritePool).
     const uint32_t testPinC = kStdPinNumChunks, testLruC = kStdLruNumChunks, testWrC = kStdWriteNumChunks;
     assert(testPinC == 64u && testLruC == 256u && testWrC == 64u);
     assert(kLgPinNumChunks == 128u && kLgLruNumChunks == 256u && kLgWriteNumChunks == 128u && kMaxCacheNumChunks == 512u);
     const uint32_t testTotalSlots = (testPinC + testLruC + testWrC) * kCacheChunkPages;
     std::vector<CacheSlot> table(testTotalSlots);
     std::vector<uint64_t> hotTable(kWakeHotCap);
+    std::vector<int32_t> pinIdxTable(kPinIndexCap);
     std::vector<uint8_t> slotTag(testTotalSlots, 0);
     WakeReadCacheMeta c;
-    c.attach(table.data(), hotTable.data(), testPinC, testLruC, testWrC);
+    c.attach(table.data(), hotTable.data(), pinIdxTable.data(), testPinC, testLruC, testWrC);
     assert(floorPow2(0) == 0 && floorPow2(1) == 1 && floorPow2(1500) == 1024 && floorPow2(2048) == 2048);
 
     // Basic alignment, warm validation & overlap checks.
@@ -283,31 +284,76 @@ int main() {
     c.invalidateRange(0, uint64_t(testTotalSlots) * kCacheSectorsPerPage);
     assert(c.pinValid == 0 && c.lruValid == 0);
 
-    // 4-way LRU eviction & pin protection in PinPool: find 5 distinct pages hashing to the same set.
+    // Full-associative PinPool invariant check helper & collision-free capacity tests.
+    auto checkPinInvariants = [](const WakeReadCacheMeta &m) {
+        uint32_t actualUsed = 0, actualValid = 0;
+        for (uint32_t i = 0; i < m.pinSlots; ++i) {
+            if (m.slots[i].state != CacheSlotState::Empty) {
+                ++actualUsed;
+                assert(m.pinIndexFind(m.slots[i].pageIdx) == int32_t(i));
+                if (m.slots[i].state == CacheSlotState::Valid) ++actualValid;
+            }
+        }
+        assert(m.pinUsed == actualUsed && m.pinValid == actualValid);
+        uint32_t indexed = 0;
+        for (uint32_t i = 0; i < kPinIndexCap; ++i) {
+            const int32_t s = m.pinIndex[i];
+            if (s == kPinIdxEmpty) continue;
+            assert(s >= 0 && uint32_t(s) < m.pinSlots);
+            assert(m.slots[s].state != CacheSlotState::Empty);
+            ++indexed;
+        }
+        assert(indexed == actualUsed);
+    };
+
+    // Previously, 5 pages hashing to the same 4-way set evicted one. Now PinPool holds ALL 5
+    // (and up to 100% of pinSlots = 16384 std / 32768 lg) with zero conflict evictions!
     std::vector<uint64_t> col;
     uint32_t targetSet = c.pinSetIndex(1);
-    for (uint64_t p = 1; col.size() < 5 && p < 1000000; ++p) {
+    for (uint64_t p = 1; col.size() < 8 && p < 1000000; ++p) {
         if (c.pinSetIndex(p) == targetSet) col.push_back(p);
     }
-    assert(col.size() == 5);
+    assert(col.size() == 8);
     ep = c.writeEpoch;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         int32_t s = c.beginFill(col[i], 8, ep, true);
         assert(s >= 0 && c.finishFill(s, col[i], ep, true));
     }
+    assert(c.pinEvicts == 0 && c.pinValid == 8 && c.pinUsed == 8);
+    for (int i = 0; i < 8; ++i) assert(c.lookupAllPinOnly(col[i] * 8, 8));
+    checkPinInvariants(c);
+
+    // Fill std PinPool to 100% (16384/16384), verify 0 evictions, pin 0..3, evict #4 via clock.
+    c.resetAll();
+    c.pinEvicts = 0;
+    c.pinWriteInvals = 0;
+    c.pinLargeWrInvals = 0;
+    ep = c.writeEpoch;
+    for (uint32_t i = 0; i < c.pinSlots; ++i) {
+        int32_t s = c.beginFill(5000000ull + i, 8, ep, true);
+        assert(s >= 0 && c.finishFill(s, 5000000ull + i, ep, true));
+    }
+    assert(c.pinValid == c.pinSlots && c.pinUsed == c.pinSlots && c.pinEvicts == 0);
+    for (uint32_t i = 0; i < c.pinSlots; ++i) assert(c.lookupAllPinOnly((5000000ull + i) * 8, 8));
     int32_t pSlots[4][kCacheMaxReadPages] = {};
     uint32_t pN[4] = {};
-    for (int i = 0; i < 4; ++i) assert(c.lookupAll(col[i] * 8, 8, pSlots[i], pN[i]) && pN[i] == 1);
-    assert(c.beginFill(col[4], 8, ep, true) < 0);  // all 4 ways pinned
-    for (int i = 0; i < 4; ++i) c.unpinSlots(pSlots[i], pN[i]);
-    // Touch col[0] so col[1] becomes LRU.
-    assert(c.lookupAll(col[0] * 8, 8, slots, nPages));
-    c.unpinSlots(slots, nPages);
-    int32_t sEvict = c.beginFill(col[4], 8, ep, true);
-    assert(sEvict >= 0 && c.finishFill(sEvict, col[4], ep, true));
-    assert(c.lookupAllPinOnly(col[0] * 8, 8));
-    assert(!c.lookupAllPinOnly(col[1] * 8, 8));
-    assert(c.lookupAllPinOnly(col[4] * 8, 8));
+    for (int i = 0; i < 4; ++i) assert(c.lookupAll((5000000ull + i) * 8, 8, pSlots[i], pN[i]) && pN[i] == 1);
+    int32_t sEvict = c.beginFill(9999999ull, 8, ep, true);
+    assert(sEvict >= 0 && c.finishFill(sEvict, 9999999ull, ep, true));
+    assert(c.pinEvicts == 1 && c.pinValid == c.pinSlots && c.pinUsed == c.pinSlots);
+    for (int i = 0; i < 4; ++i) {
+        assert(c.lookupAllPinOnly((5000000ull + i) * 8, 8));
+        c.unpinSlots(pSlots[i], pN[i]);
+    }
+    assert(c.lookupAllPinOnly(9999999ull * 8, 8));
+    checkPinInvariants(c);
+
+    // Large/unaligned write invalidation accounting vs normal write invalidation.
+    c.invalidateRange(9999999ull * 8, 8, true);
+    assert(c.pinWriteInvals == 1 && c.pinLargeWrInvals == 1 && !c.lookupAllPinOnly(9999999ull * 8, 8));
+    c.invalidateRange(5000000ull * 8, 8, false);
+    assert(c.pinWriteInvals == 2 && c.pinLargeWrInvals == 1);
+    checkPinInvariants(c);
 
     // WritePool write-through tests: concurrent unrelated writes do not abort each other,
     // overlapping writes drop the older token, failed writes discard cleanly, and bulk <= 256 KiB
@@ -381,13 +427,14 @@ int main() {
         assert(c.pinValid == 0 && c.lruValid == 0 && c.writeValid == 0);
     }
 
-    // Large-RAM tier (128+256+128 = 512 MiB) geometry & lookup verification.
+    // Large-RAM tier (128+256+128 = 512 MiB) geometry, 32768/32768 zero-conflict fill, & backward-shift fuzz.
     {
         const uint32_t lgSlots = (kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks) * kCacheChunkPages;
         std::vector<CacheSlot> lgTable(lgSlots);
         std::vector<uint64_t> lgHot(kWakeHotCap);
+        std::vector<int32_t> lgPinIdx(kPinIndexCap);
         WakeReadCacheMeta lg;
-        lg.attach(lgTable.data(), lgHot.data(), kLgPinNumChunks, kLgLruNumChunks, kLgWriteNumChunks);
+        lg.attach(lgTable.data(), lgHot.data(), lgPinIdx.data(), kLgPinNumChunks, kLgLruNumChunks, kLgWriteNumChunks);
         assert(lg.pinSlots == 32768u && lg.lruSlots == 65536u && lg.writeSlots == 32768u && lg.totalSlots == lgSlots);
         const uint64_t lep = lg.writeEpoch;
         int32_t ls = lg.beginFill(777, 144, lep);
@@ -402,6 +449,33 @@ int main() {
         lg.invalidateRange(500000 * 8, 8192u * kCacheSectorsPerPage);
         assert(lg.lookupAll(777 * 8, 16, slots, nPages) && nPages == 2);
         lg.unpinSlots(slots, nPages);
+
+        // Full 32768/32768 PinPool fill (zero collisions) + randomized insert/delete backward-shift stress.
+        lg.resetAll();
+        lg.pinEvicts = 0;
+        const uint64_t fep = lg.writeEpoch;
+        for (uint32_t i = 0; i < lg.pinSlots; ++i) {
+            const uint64_t pg = 4000000ull + uint64_t(i) * 3ull;
+            int32_t s = lg.beginFill(pg, 8, fep, true);
+            assert(s >= 0 && lg.finishFill(s, pg, fep, true));
+        }
+        assert(lg.pinValid == 32768u && lg.pinUsed == 32768u && lg.pinEvicts == 0);
+        checkPinInvariants(lg);
+        // Delete half via invalidateRange (triggers heavy backward-shift deletion), then reinsert & recheck.
+        uint64_t xors = 0x123456789abcdef1ull;
+        for (uint32_t step = 0; step < 50000u; ++step) {
+            xors ^= xors << 13; xors ^= xors >> 7; xors ^= xors << 17;
+            const uint32_t pick = uint32_t(xors % 40000u);
+            const uint64_t pg = 4000000ull + uint64_t(pick) * 3ull;
+            if ((step & 1u) == 0u) {
+                lg.invalidateRange(pg * 8, 8);
+            } else {
+                const uint64_t epNow = lg.writeEpoch;
+                int32_t s = lg.beginFill(pg, 8, epNow, true);
+                if (s >= 0) (void)lg.finishFill(s, pg, epNow, (step % 7u) != 0u);
+            }
+        }
+        checkPinInvariants(lg);
     }
 
     // Wake op log, dedicated missLog immunity when h+w >= 64, and reset.

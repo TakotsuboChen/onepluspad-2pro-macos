@@ -2,9 +2,11 @@
 // Portable two-tier 4-way set-associative clean read-only wake block cache for
 // ErhaiUsbDiskProxy. No IOKit dependencies; host-tested.
 //
-// Architecture (v6):
-//   - PinPool (64 MiB std / 128 MiB >=10 GiB RAM, 4-way): strictly reserved for wake-hot
-//     pages (touched during a wake window or loaded via root-only WakePinWarm).
+// Architecture (v7):
+//   - PinPool (64 MiB std / 128 MiB >=10 GiB RAM, full-associative O(1) via 65536-entry
+//     backward-shift hash index + clock eviction): strictly reserved for wake-hot pages
+//     (touched during a wake window or loaded via root-only WakePinWarm). Zero set-conflict
+//     evictions up to 100% capacity (32768 unique 4 KiB pages on >=10 GiB RAM).
 //     Normal Online reads/writes can NEVER evict PinPool slots.
 //   - SmallLruPool (256 MiB std / 256 MiB >=10 GiB RAM, 4-way): caches non-hot Online reads
 //     <= 128 KiB (and +/-128 KiB neighbor prefetches around hot ranges) while leaving RAM
@@ -52,11 +54,15 @@ constexpr uint32_t kWakeNeighborSectors = 256u;            // +/-128 KiB neighbo
 constexpr uint32_t kWakeHotCap = 65536u;                   // 512 KiB open-addressed hash set
 constexpr uint32_t kWakeHotMaxEntries = 32768u;            // <= 50% load factor
 constexpr uint32_t kWakeHotMaxRanges = 4096u;              // <= 64 KiB serialized property
+constexpr uint32_t kPinIndexCap = 65536u;                  // 256 KiB backward-shift index (<= 50% load for 32768 PinPool slots)
+constexpr int32_t kPinIdxEmpty = -1;
 constexpr uint64_t kWakeHotEmpty = UINT64_MAX;
 constexpr uint32_t kWakeLogCap = 64u;
 constexpr uint32_t kWakeMissLogCap = 64u;
 
 static_assert((kWakeHotCap & (kWakeHotCap - 1u)) == 0, "kWakeHotCap must be power of two");
+static_assert((kPinIndexCap & (kPinIndexCap - 1u)) == 0, "kPinIndexCap must be power of two");
+static_assert(kLgPinNumChunks * kCacheChunkPages <= kPinIndexCap / 2u, "PinPool must stay <= 50% pinIndex load");
 
 inline bool isCachePow2(uint32_t v) {
     return v != 0 && (v & (v - 1u)) == 0;
@@ -119,6 +125,7 @@ struct CacheSlot {
     uint32_t lastUse = 0;
     uint16_t pin = 0;
     CacheSlotState state = CacheSlotState::Empty;
+    uint8_t ref = 0;  // clock second-chance bit for full-associative PinPool (fits in trailing pad)
 };
 
 struct WakeHotRange {
@@ -194,6 +201,7 @@ class WakeReadCacheMeta {
 public:
     CacheSlot *slots = nullptr;       // [0, pinSlots) PinPool, [pinSlots, writeBase) SmallLruPool, [writeBase, totalSlots) WritePool
     uint64_t *hotSet = nullptr;       // kWakeHotCap open-addressed hash table
+    int32_t *pinIndex = nullptr;      // kPinIndexCap open-addressed index (pageIdx -> PinPool slotIdx)
     uint32_t pinSlots = 0;
     uint32_t lruSlots = 0;
     uint32_t writeSlots = 0;
@@ -207,6 +215,8 @@ public:
     bool writeEnabled = false;        // true if WritePool chunks allocated
     uint64_t writeEpoch = 1;
     uint32_t useClock = 0;
+    uint32_t pinCursor = 0;
+    uint32_t pinUsed = 0;
     uint32_t pinValid = 0;
     uint32_t lruValid = 0;
     uint32_t writeValid = 0;
@@ -216,6 +226,9 @@ public:
 
     uint64_t fills = 0;
     uint64_t pinFills = 0;
+    uint64_t pinEvicts = 0;
+    uint64_t pinWriteInvals = 0;
+    uint64_t pinLargeWrInvals = 0;
     uint64_t writeFills = 0;
     uint64_t bulkSkips = 0;        // 4 KiB pages skipped by SmallLruPool (> 128 KiB non-hot reads)
     uint64_t bulkSkipReads = 0;    // count of > 128 KiB non-hot reads skipped by SmallLruPool
@@ -246,10 +259,11 @@ public:
     uint32_t wakeWritesCur = 0;
     uint32_t wakeUncachedCur = 0;
 
-    void attach(CacheSlot *table, uint64_t *hotTable,
+    void attach(CacheSlot *table, uint64_t *hotTable, int32_t *pinIndexTable,
                 uint32_t pinChunksIn, uint32_t lruChunksIn, uint32_t writeChunksIn) {
         slots = table;
         hotSet = hotTable;
+        pinIndex = pinIndexTable;
         pinSlots = isCachePow2(pinChunksIn) ? pinChunksIn * kCacheChunkPages : 0u;
         lruSlots = isCachePow2(lruChunksIn) ? lruChunksIn * kCacheChunkPages : 0u;
         writeSlots = isCachePow2(writeChunksIn) ? writeChunksIn * kCacheChunkPages : 0u;
@@ -262,6 +276,87 @@ public:
         lruEnabled = (lruSlots > 0);
         writeEnabled = (writeSlots > 0);
         resetAll();
+    }
+
+    uint32_t pinHashSlot(uint64_t pageIdx) const {
+        return uint32_t(cacheMix64(pageIdx)) & (kPinIndexCap - 1u);
+    }
+
+    int32_t pinIndexFind(uint64_t pageIdx) const {
+        if (!pinIndex || !slots || pinSlots == 0) return -1;
+        const uint32_t mask = kPinIndexCap - 1u;
+        uint32_t idx = pinHashSlot(pageIdx);
+        for (uint32_t probe = 0; probe < kPinIndexCap; ++probe) {
+            const int32_t sIdx = pinIndex[idx];
+            if (sIdx == kPinIdxEmpty) return -1;
+            if (sIdx >= 0 && uint32_t(sIdx) < pinSlots &&
+                slots[sIdx].state != CacheSlotState::Empty &&
+                slots[sIdx].pageIdx == pageIdx) {
+                return sIdx;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        return -1;
+    }
+
+    void pinIndexInsert(uint64_t pageIdx, int32_t slotIdx) {
+        if (!pinIndex || slotIdx < 0 || uint32_t(slotIdx) >= pinSlots) return;
+        const uint32_t mask = kPinIndexCap - 1u;
+        uint32_t idx = pinHashSlot(pageIdx);
+        for (uint32_t probe = 0; probe < kPinIndexCap; ++probe) {
+            const int32_t cur = pinIndex[idx];
+            if (cur == kPinIdxEmpty || cur == slotIdx) {
+                pinIndex[idx] = slotIdx;
+                return;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void pinIndexRemove(uint64_t pageIdx, int32_t slotIdx) {
+        if (!pinIndex || !slots) return;
+        const uint32_t mask = kPinIndexCap - 1u;
+        uint32_t idx = pinHashSlot(pageIdx);
+        uint32_t hole = kPinIndexCap;
+        for (uint32_t probe = 0; probe < kPinIndexCap; ++probe) {
+            const int32_t cur = pinIndex[idx];
+            if (cur == kPinIdxEmpty) return;
+            if (cur == slotIdx) {
+                hole = idx;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        if (hole == kPinIndexCap) return;
+        uint32_t scan = (hole + 1u) & mask;
+        for (uint32_t probe = 0; probe < kPinIndexCap; ++probe) {
+            const int32_t cur = pinIndex[scan];
+            if (cur == kPinIdxEmpty) {
+                pinIndex[hole] = kPinIdxEmpty;
+                return;
+            }
+            const uint32_t home = pinHashSlot(slots[cur].pageIdx);
+            const uint32_t dHole = (hole - home) & mask;
+            const uint32_t dScan = (scan - home) & mask;
+            if (dHole < dScan) {
+                pinIndex[hole] = cur;
+                hole = scan;
+            }
+            scan = (scan + 1u) & mask;
+        }
+        pinIndex[hole] = kPinIdxEmpty;
+    }
+
+    void pinReleaseToEmpty(int32_t slotIdx) {
+        CacheSlot &s = slots[slotIdx];
+        if (uint32_t(slotIdx) < pinSlots && s.state != CacheSlotState::Empty) {
+            pinIndexRemove(s.pageIdx, slotIdx);
+            if (pinUsed > 0) --pinUsed;
+        }
+        s.state = CacheSlotState::Empty;
+        s.pageIdx = 0;
+        s.fillEpoch = 0;
+        s.ref = 0;
     }
 
     uint32_t pinSetIndex(uint64_t pageIdx) const {
@@ -283,7 +378,12 @@ public:
         if (hotSet) {
             for (uint32_t i = 0; i < kWakeHotCap; ++i) hotSet[i] = kWakeHotEmpty;
         }
+        if (pinIndex) {
+            for (uint32_t i = 0; i < kPinIndexCap; ++i) pinIndex[i] = kPinIdxEmpty;
+        }
         ++writeEpoch;
+        pinCursor = 0;
+        pinUsed = 0;
         pinValid = 0;
         lruValid = 0;
         writeValid = 0;
@@ -349,13 +449,8 @@ public:
     }
 
     bool hasValidPinPage(uint64_t pageIdx) const {
-        if (!slots) return false;
-        const uint32_t pBase = pinSetIndex(pageIdx) * kCacheWays;
-        for (uint32_t w = 0; w < kCacheWays; ++w) {
-            const CacheSlot &s = slots[pBase + w];
-            if (s.state == CacheSlotState::Valid && s.pageIdx == pageIdx) return true;
-        }
-        return false;
+        const int32_t sIdx = pinIndexFind(pageIdx);
+        return sIdx >= 0 && slots[sIdx].state == CacheSlotState::Valid;
     }
 
     uint32_t snapshotMissingHotPages(uint64_t *out, uint32_t maxOut) const {
@@ -447,8 +542,67 @@ public:
         return chosen;
     }
 
+    int32_t reserveInPinPool(uint64_t pageIdx, uint64_t startEpoch) {
+        if (!slots || !pinIndex || pinSlots == 0) return -1;
+        const int32_t existing = pinIndexFind(pageIdx);
+        if (existing >= 0) {
+            CacheSlot &s = slots[existing];
+            if (s.state == CacheSlotState::Valid) {
+                s.lastUse = ++useClock;
+                s.ref = 1;
+            }
+            return -1;
+        }
+        int32_t chosen = -1;
+        if (pinUsed < pinSlots) {
+            uint32_t idx = pinCursor;
+            for (uint32_t step = 0; step < pinSlots; ++step) {
+                CacheSlot &s = slots[idx];
+                if (s.state == CacheSlotState::Empty && s.pin == 0) {
+                    chosen = int32_t(idx);
+                    pinCursor = (idx + 1u == pinSlots) ? 0u : (idx + 1u);
+                    break;
+                }
+                idx = (idx + 1u == pinSlots) ? 0u : (idx + 1u);
+            }
+        }
+        if (chosen < 0) {
+            // PinPool is 100% full: clock second-chance eviction (never skips unpinned Valid slots).
+            uint32_t idx = pinCursor;
+            for (uint32_t step = 0; step < pinSlots * 2u; ++step) {
+                CacheSlot &s = slots[idx];
+                if (s.state == CacheSlotState::Valid && s.pin == 0) {
+                    if (s.ref != 0) {
+                        s.ref = 0;
+                    } else {
+                        chosen = int32_t(idx);
+                        pinCursor = (idx + 1u == pinSlots) ? 0u : (idx + 1u);
+                        break;
+                    }
+                }
+                idx = (idx + 1u == pinSlots) ? 0u : (idx + 1u);
+            }
+        }
+        if (chosen < 0) return -1;
+        CacheSlot &dst = slots[chosen];
+        if (dst.state == CacheSlotState::Valid) {
+            pinIndexRemove(dst.pageIdx, chosen);
+            decValid(chosen);
+            ++pinEvicts;
+        } else {
+            ++pinUsed;
+        }
+        dst.pageIdx = pageIdx;
+        dst.fillEpoch = startEpoch;
+        dst.state = CacheSlotState::Filling;
+        dst.lastUse = ++useClock;
+        dst.ref = 1;
+        pinIndexInsert(pageIdx, chosen);
+        return chosen;
+    }
+
     // Reserve a slot for filling `pageIdx` under `startEpoch`.
-    // Hot pages always enter PinPool; non-hot Online reads enter SmallLruPool only if <= 128 KiB.
+    // Hot pages always enter full-associative PinPool; non-hot Online reads enter SmallLruPool only if <= 128 KiB.
     int32_t beginFill(uint64_t pageIdx, uint64_t countSectors, uint64_t startEpoch,
                       bool forceHot = false, bool *outBulkSkip = nullptr) {
         if (!slots || pinSlots == 0 || startEpoch != writeEpoch) {
@@ -456,7 +610,7 @@ public:
             return -1;
         }
         if (forceHot || isHot(pageIdx)) {
-            return reserveInPool(0, pinSetIndex(pageIdx), pageIdx, startEpoch);
+            return reserveInPinPool(pageIdx, startEpoch);
         }
         if (!lruEnabled) return -1;
         if (countSectors > kSmallLruMaxSectors) {
@@ -472,7 +626,7 @@ public:
     int32_t beginWriteThrough(uint64_t pageIdx, uint64_t writeToken) {
         if (!slots || pinSlots == 0 || writeToken == 0) return -1;
         if (isHot(pageIdx)) {
-            return reserveInPool(0, pinSetIndex(pageIdx), pageIdx, writeToken);
+            return reserveInPinPool(pageIdx, writeToken);
         }
         if (!writeEnabled) return -1;
         return reserveInPool(writeBase, writeSetIndex(pageIdx), pageIdx, writeToken);
@@ -482,11 +636,7 @@ public:
         if (!slots || slotIdx < 0 || uint32_t(slotIdx) >= totalSlots || writeToken == 0) return false;
         CacheSlot &s = slots[slotIdx];
         if (s.state == CacheSlotState::InvalidatePending && s.pageIdx == pageIdx && s.fillEpoch == writeToken) {
-            if (s.pin == 0) {
-                s.state = CacheSlotState::Empty;
-                s.pageIdx = 0;
-                s.fillEpoch = 0;
-            }
+            if (s.pin == 0) pinReleaseToEmpty(slotIdx);
             ++epochSkips;
             return false;
         }
@@ -497,6 +647,7 @@ public:
         if (writeOk) {
             s.state = CacheSlotState::Valid;
             s.lastUse = ++useClock;
+            s.ref = 1;
             ++fills;
             if (uint32_t(slotIdx) < pinSlots) {
                 ++pinValid;
@@ -509,11 +660,7 @@ public:
             }
             return true;
         }
-        if (s.pin == 0) {
-            s.state = CacheSlotState::Empty;
-            s.pageIdx = 0;
-            s.fillEpoch = 0;
-        }
+        if (s.pin == 0) pinReleaseToEmpty(slotIdx);
         return false;
     }
 
@@ -527,6 +674,7 @@ public:
             writeEpoch == startEpoch) {
             s.state = CacheSlotState::Valid;
             s.lastUse = ++useClock;
+            s.ref = 1;
             ++fills;
             if (uint32_t(slotIdx) < pinSlots) {
                 ++pinValid;
@@ -540,34 +688,37 @@ public:
             return true;
         }
         if (s.state == CacheSlotState::Filling || s.state == CacheSlotState::InvalidatePending) {
-            if (s.pin == 0) {
-                s.state = CacheSlotState::Empty;
-                s.pageIdx = 0;
-                s.fillEpoch = 0;
-            }
+            if (s.pin == 0) pinReleaseToEmpty(slotIdx);
         }
         ++epochSkips;
         return false;
     }
 
-    void invalidateSlot(CacheSlot &s, int32_t slotIdx) {
+    void invalidateSlot(CacheSlot &s, int32_t slotIdx, bool largeOrUnaligned = false) {
+        const bool inPin = (uint32_t(slotIdx) < pinSlots);
         if (s.state == CacheSlotState::Valid) {
-            if (s.pin > 0) {
-                s.state = CacheSlotState::InvalidatePending;
-            } else {
-                s.state = CacheSlotState::Empty;
-                s.pageIdx = 0;
-                s.fillEpoch = 0;
+            if (inPin) {
+                ++pinWriteInvals;
+                if (largeOrUnaligned) ++pinLargeWrInvals;
             }
             decValid(slotIdx);
             ++invals;
+            if (s.pin > 0) {
+                s.state = CacheSlotState::InvalidatePending;
+            } else {
+                pinReleaseToEmpty(slotIdx);
+            }
         } else if (s.state == CacheSlotState::Filling) {
+            if (inPin) {
+                ++pinWriteInvals;
+                if (largeOrUnaligned) ++pinLargeWrInvals;
+            }
             s.state = CacheSlotState::InvalidatePending;
             ++invals;
         }
     }
 
-    void invalidateRange(uint64_t block, uint64_t count) {
+    void invalidateRange(uint64_t block, uint64_t count, bool largeOrUnaligned = false) {
         ++writeEpoch;
         if (!slots || totalSlots == 0 || count == 0) return;
         const uint64_t firstPage = block / kCacheSectorsPerPage;
@@ -578,34 +729,31 @@ public:
         const uint64_t fullWipePages = totalSlots / (kCacheWays * activePools);
         if (wrap || lastPage - firstPage >= fullWipePages) {
             for (uint32_t i = 0; i < totalSlots; ++i) {
-                invalidateSlot(slots[i], int32_t(i));
+                invalidateSlot(slots[i], int32_t(i), largeOrUnaligned);
             }
             return;
         }
         for (uint64_t p = firstPage; p <= lastPage; ++p) {
-            const uint32_t pBase = pinSetIndex(p) * kCacheWays;
-            for (uint32_t w = 0; w < kCacheWays; ++w) {
-                const uint32_t idx = pBase + w;
-                if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx));
-            }
+            const int32_t pIdx = pinIndexFind(p);
+            if (pIdx >= 0) invalidateSlot(slots[pIdx], pIdx, largeOrUnaligned);
             if (lruEnabled) {
                 const uint32_t lBase = pinSlots + lruSetIndex(p) * kCacheWays;
                 for (uint32_t w = 0; w < kCacheWays; ++w) {
                     const uint32_t idx = lBase + w;
-                    if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx));
+                    if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx), largeOrUnaligned);
                 }
             }
             if (writeEnabled) {
                 const uint32_t wBase = writeBase + writeSetIndex(p) * kCacheWays;
                 for (uint32_t w = 0; w < kCacheWays; ++w) {
                     const uint32_t idx = wBase + w;
-                    if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx));
+                    if (slots[idx].pageIdx == p) invalidateSlot(slots[idx], int32_t(idx), largeOrUnaligned);
                 }
             }
         }
     }
 
-    // Search PinPool, then WritePool, then SmallLruPool. Pins all matched slots until unpinSlots().
+    // Search PinPool (O(1) full-associative), then WritePool, then SmallLruPool. Pins all matched slots until unpinSlots().
     bool lookupAll(uint64_t block, uint64_t count, int32_t outSlots[kCacheMaxReadPages], uint32_t &outPages) {
         outPages = 0;
         if (!slots || pinSlots == 0 || !isCacheableRange(512u, block, count)) return false;
@@ -614,13 +762,10 @@ public:
         for (uint32_t i = 0; i < pages; ++i) {
             const uint64_t p = firstPage + i;
             int32_t hit = -1;
-            const uint32_t pBase = pinSetIndex(p) * kCacheWays;
-            for (uint32_t w = 0; w < kCacheWays; ++w) {
-                CacheSlot &s = slots[pBase + w];
-                if (s.state == CacheSlotState::Valid && s.pageIdx == p && s.pin < 0xffffu) {
-                    hit = int32_t(pBase + w);
-                    break;
-                }
+            const int32_t pIdx = pinIndexFind(p);
+            if (pIdx >= 0) {
+                CacheSlot &s = slots[pIdx];
+                if (s.state == CacheSlotState::Valid && s.pin < 0xffffu) hit = pIdx;
             }
             if (hit < 0 && writeEnabled) {
                 const uint32_t wBase = writeBase + writeSetIndex(p) * kCacheWays;
@@ -648,6 +793,7 @@ public:
         for (uint32_t i = 0; i < pages; ++i) {
             CacheSlot &s = slots[outSlots[i]];
             s.lastUse = ++useClock;
+            s.ref = 1;
             ++s.pin;
         }
         outPages = pages;
@@ -659,14 +805,8 @@ public:
         const uint32_t pages = uint32_t(count / kCacheSectorsPerPage);
         const uint64_t firstPage = block / kCacheSectorsPerPage;
         for (uint32_t i = 0; i < pages; ++i) {
-            const uint64_t p = firstPage + i;
-            const uint32_t pBase = pinSetIndex(p) * kCacheWays;
-            bool ok = false;
-            for (uint32_t w = 0; w < kCacheWays; ++w) {
-                const CacheSlot &s = slots[pBase + w];
-                if (s.state == CacheSlotState::Valid && s.pageIdx == p) { ok = true; break; }
-            }
-            if (!ok) return false;
+            const int32_t pIdx = pinIndexFind(firstPage + i);
+            if (pIdx < 0 || slots[pIdx].state != CacheSlotState::Valid) return false;
         }
         return true;
     }
@@ -679,9 +819,7 @@ public:
             CacheSlot &s = slots[idx];
             if (s.pin > 0) --s.pin;
             if (s.pin == 0 && s.state == CacheSlotState::InvalidatePending) {
-                s.state = CacheSlotState::Empty;
-                s.pageIdx = 0;
-                s.fillEpoch = 0;
+                pinReleaseToEmpty(idx);
             }
         }
     }

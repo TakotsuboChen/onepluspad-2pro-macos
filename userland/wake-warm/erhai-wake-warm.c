@@ -49,7 +49,9 @@ static const size_t kReadBufBytes = 1024u * 1024u;
 static const size_t kYieldStrideBytes = 16u * 1024u * 1024u;
 static const uint64_t kLargeRamThresholdBytes = 10ull * 1024ull * 1024ull * 1024ull;
 static const uint64_t kWarmAlignSectors = 512u; /* 256 KiB cluster align (idempotent) */
-static const uint64_t kWarmExpandMaxBytes = 64ull * 1024ull * 1024ull;
+static const uint64_t kWarmExpandLgBytes = 112ull * 1024ull * 1024ull;
+static const uint64_t kWarmExpandStdBytes = 56ull * 1024ull * 1024ull;
+static const uint64_t kWarmMergeMaxSectors = 256u * 8u; /* 1 MiB max merged run */
 static const size_t kL2pMaxRanges = 512u;
 static const size_t kL2pMaxBytes = 32u * 1024u * 1024u;
 static const size_t kL2pSliceBytes = 256u * 1024u;
@@ -120,6 +122,7 @@ static volatile sig_atomic_t g_rewarm = 0;
 static struct watch_entry g_watches[kMaxWatches];
 static size_t g_watch_count = 0;
 static size_t g_dylddata_cap = kDyldDataWarmStdBytes;
+static uint64_t g_warm_expand_cap = kWarmExpandStdBytes;
 
 static void on_stop_signal(int sig) {
     (void)sig;
@@ -161,8 +164,10 @@ static void detect_ram_budget(void) {
     size_t len = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize >= kLargeRamThresholdBytes) {
         g_dylddata_cap = kDyldDataWarmLgBytes;
+        g_warm_expand_cap = kWarmExpandLgBytes;
     } else {
         g_dylddata_cap = kDyldDataWarmStdBytes;
+        g_warm_expand_cap = kWarmExpandStdBytes;
     }
 }
 
@@ -566,43 +571,61 @@ static int cmp_hot_range(const void *a, const void *b) {
     return 0;
 }
 
-static size_t align_and_merge_warm_ranges(struct hot_range *buf, size_t n, uint64_t total_blocks) {
+static size_t align_and_merge_warm_ranges(struct hot_range *buf, size_t n,
+                                            uint64_t total_blocks, uint64_t max_expand_bytes,
+                                            uint64_t *est_bytes_out) {
+    if (est_bytes_out) *est_bytes_out = 0;
     if (n == 0) return 0;
-    uint64_t est_bytes = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (buf[i].count == 0) continue;
-        uint64_t lo = buf[i].block & ~(kWarmAlignSectors - 1u);
-        uint64_t end = buf[i].block + buf[i].count;
-        if (end < buf[i].block) continue;
-        uint64_t hi = (end + kWarmAlignSectors - 1u) & ~(kWarmAlignSectors - 1u);
-        if (hi < end) hi = end;
-        if (total_blocks > 0 && hi > total_blocks) hi = total_blocks & ~7ull;
-        if (hi <= lo) continue;
-        uint64_t span = hi - lo;
-        if (span > UINT32_MAX) continue;
-        if (est_bytes + span * kSectorBytes > kWarmExpandMaxBytes) break;
-        est_bytes += span * kSectorBytes;
-        buf[i].block = lo;
-        buf[i].count = (uint32_t)span;
-        buf[i].pad = 0;
-    }
     qsort(buf, n, sizeof(*buf), cmp_hot_range);
+    uint64_t est_bytes = 0;
     size_t out = 0;
     for (size_t i = 0; i < n; ++i) {
         if (buf[i].count == 0) continue;
-        if (out > 0) {
-            uint64_t prev_end = buf[out - 1u].block + buf[out - 1u].count;
-            uint64_t cur_end = buf[i].block + buf[i].count;
-            if (buf[i].block <= prev_end && cur_end >= buf[i].block &&
-                (cur_end > prev_end ? (cur_end - buf[out - 1u].block) : buf[out - 1u].count) <= 256u * 8u) {
-                if (cur_end > prev_end) {
-                    buf[out - 1u].count = (uint32_t)(cur_end - buf[out - 1u].block);
-                }
-                continue;
+        uint64_t raw_blk = buf[i].block;
+        uint64_t raw_end = raw_blk + buf[i].count;
+        if (raw_end < raw_blk) continue;
+        if (total_blocks > 0 && raw_end > total_blocks) raw_end = total_blocks & ~7ull;
+        if (raw_end <= raw_blk) continue;
+
+        uint64_t use_blk = raw_blk;
+        uint64_t use_end = raw_end;
+        uint64_t lo = raw_blk & ~(kWarmAlignSectors - 1u);
+        uint64_t hi = (raw_end + kWarmAlignSectors - 1u) & ~(kWarmAlignSectors - 1u);
+        if (hi < raw_end) hi = raw_end;
+        if (total_blocks > 0 && hi > total_blocks) hi = total_blocks & ~7ull;
+        if (hi > lo && (hi - lo) <= UINT32_MAX) {
+            uint64_t prev_end = (out > 0) ? (buf[out - 1u].block + buf[out - 1u].count) : 0ull;
+            uint64_t extra_lo = (out > 0 && lo < prev_end) ? prev_end : lo;
+            uint64_t extra_sec = (hi > extra_lo) ? (hi - extra_lo) : 0ull;
+            if (est_bytes + extra_sec * kSectorBytes <= max_expand_bytes) {
+                use_blk = lo;
+                use_end = hi;
+                est_bytes += extra_sec * kSectorBytes;
+            } else {
+                uint64_t raw_lo = (out > 0 && raw_blk < prev_end) ? prev_end : raw_blk;
+                uint64_t raw_extra = (raw_end > raw_lo) ? (raw_end - raw_lo) : 0ull;
+                est_bytes += raw_extra * kSectorBytes;
             }
         }
-        buf[out++] = buf[i];
+        if (out > 0) {
+            uint64_t prev_blk = buf[out - 1u].block;
+            uint64_t prev_end = prev_blk + buf[out - 1u].count;
+            uint64_t merged_end = (use_end > prev_end) ? use_end : prev_end;
+            if (use_blk <= prev_end && (merged_end - prev_blk) <= kWarmMergeMaxSectors) {
+                buf[out - 1u].count = (uint32_t)(merged_end - prev_blk);
+                continue;
+            }
+            if (use_blk < prev_end) {
+                use_blk = prev_end;
+                if (use_end <= use_blk) continue;
+            }
+        }
+        buf[out].block = use_blk;
+        buf[out].count = (uint32_t)(use_end - use_blk);
+        buf[out].pad = 0;
+        ++out;
     }
+    if (est_bytes_out) *est_bytes_out = est_bytes;
     return out;
 }
 
@@ -648,13 +671,18 @@ static int warm_from_file(io_service_t svc, const char *path,
     }
     close(fd);
     uint64_t total_blocks = find_whole_disk_blocks(svc);
-    size_t send_n = (total_blocks > 0) ? align_and_merge_warm_ranges(buf, hdr.range_count, total_blocks)
+    uint64_t est_bytes = 0;
+    size_t send_n = (total_blocks > 0) ? align_and_merge_warm_ranges(buf, hdr.range_count, total_blocks,
+                                                                     g_warm_expand_cap, &est_bytes)
                                        : (size_t)hdr.range_count;
     int rc = submit_warm_ranges(svc, buf, send_n);
     free(buf);
     if (rc > 0) {
-        fprintf(stderr, "erhai-wake-warm: warmed %u -> %zu aligned range(s) (%zu B, build=%.31s)\n",
-                hdr.range_count, send_n, payload_len, os_build);
+        fprintf(stderr, "erhai-wake-warm: warmed %u -> %zu aligned range(s) (%llu/%llu KiB, build=%.31s)\n",
+                hdr.range_count, send_n,
+                (unsigned long long)(est_bytes / 1024u),
+                (unsigned long long)(g_warm_expand_cap / 1024u),
+                os_build);
         fflush(stderr);
     }
     return rc;
@@ -710,6 +738,7 @@ int main(int argc, char **argv) {
     get_os_build(os_build);
     get_root_vol_uuid(vol_uuid);
 
+    detect_ram_budget();
     io_service_t svc = find_proxy(do_save_only ? 5 : 30);
     if (svc == MACH_PORT_NULL) {
         return 0;
@@ -726,7 +755,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    detect_ram_budget();
     uint8_t *rbuf = (uint8_t *)malloc(kReadBufBytes);
     if (!rbuf) {
         IOObjectRelease(svc);
