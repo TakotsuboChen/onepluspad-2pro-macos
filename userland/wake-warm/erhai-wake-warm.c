@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Root LaunchDaemon for ErhaiUsbDiskProxy (v10):
+// Root LaunchDaemon for ErhaiUsbDiskProxy (v11):
 //   1. Persists WakeHotRanges across reboots with an OS-build + volume-UUID header
 //      (/var/db/erhai-wake-hot.bin, mode 0600) so OS updates never replay stale LBAs.
-//      Sorts, deduplicates, and expands clusters to 256 KiB alignment (320 MiB cap on
-//      >=10 GiB RAM, 56 MiB std) into 512 MiB full-associative PinPool.
-//   2. Maps critical wake files via F_LOG2PHYS_EXT (+ dynamic Apple_APFS partition Base)
-//      into WakePinWarm (96 MiB cap) so cold boot #1 after an update hits PinPool —
-//      including APFS ..namedfork/rsrc forks, keychains, and WindowServer/loginwindow
-//      Metal shader caches.
+//      Sorts, deduplicates, and expands clusters to 512 KiB alignment (512 MiB cap on
+//      >=10 GiB RAM, 56 MiB std) into 2048 MiB full-associative PinPool.
+//   2. Maps critical wake files and the 11 hottest read-only dyld shared cache shards
+//      (.25/.54/.79.dylddata, .26/.55/.80.dyldreadonly, .32/.34/.42/.44/.46) via
+//      F_LOG2PHYS_EXT (+ dynamic Apple_APFS partition Base) into WakePinWarm (1600 MiB
+//      cap on >=10 GiB RAM) so even cold boot #1 after an OS update hits PinPool —
+//      bypassing shared_region_pager UBC misses and APFS RdMeta stalls with 0 dirty COW.
+//      Excludes write-churning keychain-2.db from full l2p pinning to prevent pre-sleep
+//      write-invalidation starvation.
 //   3. Warms critical wake files (including APFS ..namedfork/rsrc forks and System.keychain),
 //      all *.dylddata / *.dyldreadonly shards, and live resident pages across all dyld shared
 //      cache shards (discovered via mincore(), no hardcoded shard numbers) using sequential
@@ -43,27 +46,30 @@ static const char *kStatePath = "/var/db/erhai-wake-hot.bin";
 static const char *kStateTmp  = "/var/db/erhai-wake-hot.bin.tmp";
 static const uint32_t kStateMagic = 0x57485245u; /* "ERHW" */
 static const uint32_t kStateVersion = 2u;
-static const size_t kMaxRanges = 8192u;
+static const size_t kMaxRanges = 16384u;
 static const size_t kMaxPayloadBytes = kMaxRanges * 16u;
 enum {
     kMaxWatches = 64,
 };
 static const size_t kCritWarmMaxFile = 32u * 1024u * 1024u;
+static const size_t kDyldShardL2pMaxFile = 256u * 1024u * 1024u;
 static const size_t kCritWarmCapBytes = 256u * 1024u * 1024u;
 static const size_t kDyldDataWarmLgBytes = 896u * 1024u * 1024u;   /* covers .dylddata (575M) + .dyldreadonly (180M) */
 static const size_t kDyldDataWarmStdBytes = 256u * 1024u * 1024u;
-static const size_t kDyldActiveWarmLgBytes = 3584u * 1024u * 1024u; /* mincore()-resident pages across all 84 dyld shards */
+static const size_t kDyldActiveWarmLgBytes = 1024u * 1024u * 1024u; /* mincore()-resident pages across dyld shards */
 static const size_t kDyldActiveWarmStdBytes = 256u * 1024u * 1024u;
 static const size_t kDyldChunkMapBytes = 64u * 1024u * 1024u;
 static const size_t kReadBufBytes = 1024u * 1024u;
 static const size_t kYieldStrideBytes = 16u * 1024u * 1024u;
 static const uint64_t kLargeRamThresholdBytes = 10ull * 1024ull * 1024ull * 1024ull;
-static const uint64_t kWarmAlignSectors = 512u; /* 256 KiB cluster align (idempotent) */
-static const uint64_t kWarmExpandLgBytes = 320ull * 1024ull * 1024ull;
+static const uint64_t kWarmAlignSectors = 1024u; /* 512 KiB cluster align (absorbs adjacent edge misses) */
+static const uint64_t kWarmExpandLgBytes = 512ull * 1024ull * 1024ull;
 static const uint64_t kWarmExpandStdBytes = 56ull * 1024ull * 1024ull;
 static const uint64_t kWarmMergeMaxSectors = 256u * 8u; /* 1 MiB max merged run */
-static const size_t kL2pMaxRanges = 1536u;
-static const size_t kL2pMaxBytes = 96u * 1024u * 1024u;
+static const size_t kL2pMaxRanges = 8192u;
+static const size_t kL2pLgMaxBytes = 1600u * 1024u * 1024u;
+static const size_t kL2pStdMaxBytes = 16u * 1024u * 1024u;
+static const size_t kL2pSubmitChunk = 1024u;
 static const size_t kL2pSliceBytes = 256u * 1024u;
 static const uint64_t kSectorBytes = 512u;
 static const uint64_t kCachePageBytes = 4096u;
@@ -148,13 +154,30 @@ static const struct {
 static const struct {
     const char *pattern;
     int watch_vnode;
+    int pin_l2p;
 } kCriticalGlobs[] = {
-    { "/Users/*/Library/Keychains/login.keychain-db", 1 },
-    { "/Users/*/Library/Keychains/*/keychain-2.db", 1 },
-    { "/private/var/folders/zz/*/C/WindowServer/com.apple.WindowServer/com.apple.metal/*/functions.data", 0 },
-    { "/private/var/folders/zz/*/C/WindowServer/com.apple.WindowServer/com.apple.metal/*/libraries.data", 0 },
-    { "/private/var/folders/*/*/C/com.apple.loginwindow/com.apple.metal/*/libraries.data", 0 },
-    { "/private/var/folders/*/*/C/com.apple.loginwindow/com.apple.metal/*/functions.data", 0 },
+    { "/Users/*/Library/Keychains/login.keychain-db", 1, 1 },
+    /* keychain-2.db (~16 MiB) churns writes heavily; UBC-warm only (hot.bin captures active pages). */
+    { "/Users/*/Library/Keychains/*/keychain-2.db", 1, 0 },
+    { "/private/var/folders/zz/*/C/WindowServer/com.apple.WindowServer/com.apple.metal/*/functions.data", 0, 1 },
+    { "/private/var/folders/zz/*/C/WindowServer/com.apple.WindowServer/com.apple.metal/*/libraries.data", 0, 1 },
+    { "/private/var/folders/*/*/C/com.apple.loginwindow/com.apple.metal/*/libraries.data", 0, 1 },
+    { "/private/var/folders/*/*/C/com.apple.loginwindow/com.apple.metal/*/functions.data", 0, 1 },
+};
+
+/* Read-only dyld shared cache shards most heavily hit by shared_region_pager on W1 (~1.38 GiB total). */
+static const char *const kHotDyldL2pShards[] = {
+    "dyld_shared_cache_arm64e.25.dylddata",
+    "dyld_shared_cache_arm64e.32",
+    "dyld_shared_cache_arm64e.54.dylddata",
+    "dyld_shared_cache_arm64e.26.dyldreadonly",
+    "dyld_shared_cache_arm64e.34",
+    "dyld_shared_cache_arm64e.42",
+    "dyld_shared_cache_arm64e.44",
+    "dyld_shared_cache_arm64e.46",
+    "dyld_shared_cache_arm64e.79.dylddata",
+    "dyld_shared_cache_arm64e.55.dyldreadonly",
+    "dyld_shared_cache_arm64e.80.dyldreadonly",
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -164,6 +187,9 @@ static size_t g_watch_count = 0;
 static size_t g_dylddata_cap = kDyldDataWarmStdBytes;
 static size_t g_dyld_active_cap = kDyldActiveWarmStdBytes;
 static uint64_t g_warm_expand_cap = kWarmExpandStdBytes;
+static size_t g_l2p_max_bytes = kL2pStdMaxBytes;
+static int g_is_large_ram = 0;
+static int g_l2p_dyld_pinned = 0;
 static volatile uint8_t g_touch_sink = 0;
 
 static void on_stop_signal(int sig) {
@@ -205,13 +231,17 @@ static void detect_ram_budget(void) {
     uint64_t memsize = 0;
     size_t len = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize >= kLargeRamThresholdBytes) {
+        g_is_large_ram = 1;
         g_dylddata_cap = kDyldDataWarmLgBytes;
         g_dyld_active_cap = kDyldActiveWarmLgBytes;
         g_warm_expand_cap = kWarmExpandLgBytes;
+        g_l2p_max_bytes = kL2pLgMaxBytes;
     } else {
+        g_is_large_ram = 0;
         g_dylddata_cap = kDyldDataWarmStdBytes;
         g_dyld_active_cap = kDyldActiveWarmStdBytes;
         g_warm_expand_cap = kWarmExpandStdBytes;
+        g_l2p_max_bytes = kL2pStdMaxBytes;
     }
 }
 
@@ -406,30 +436,32 @@ static void warm_dylddata_ubc(uint8_t *buf, size_t buf_cap) {
     };
     size_t total_bytes = 0;
     size_t shards = 0;
-    for (size_t gi = 0; gi < sizeof(kGlobs) / sizeof(kGlobs[0]); ++gi) {
-        glob_t g;
-        memset(&g, 0, sizeof(g));
-        if (glob(kGlobs[gi], 0, NULL, &g) == 0) {
-            for (size_t i = 0; i < g.gl_pathc && total_bytes < g_dylddata_cap && !g_stop; ++i) {
-                int fd = open(g.gl_pathv[i], O_RDONLY);
-                if (fd < 0) continue;
-                size_t got = pread_warm_fd(fd, (uint64_t)(g_dylddata_cap - total_bytes),
-                                           buf, buf_cap, 1);
-                if (got > 0) {
-                    (void)touch_active_fd(fd, (uint64_t)got, 0, 1);
-                    total_bytes += got;
-                    ++shards;
+    if (!g_l2p_dyld_pinned) {
+        for (size_t gi = 0; gi < sizeof(kGlobs) / sizeof(kGlobs[0]); ++gi) {
+            glob_t g;
+            memset(&g, 0, sizeof(g));
+            if (glob(kGlobs[gi], 0, NULL, &g) == 0) {
+                for (size_t i = 0; i < g.gl_pathc && total_bytes < g_dylddata_cap && !g_stop; ++i) {
+                    int fd = open(g.gl_pathv[i], O_RDONLY);
+                    if (fd < 0) continue;
+                    size_t got = pread_warm_fd(fd, (uint64_t)(g_dylddata_cap - total_bytes),
+                                               buf, buf_cap, 1);
+                    if (got > 0) {
+                        (void)touch_active_fd(fd, (uint64_t)got, 0, 1);
+                        total_bytes += got;
+                        ++shards;
+                    }
+                    close(fd);
                 }
-                close(fd);
+                globfree(&g);
             }
-            globfree(&g);
+            if (gi == 1 && shards > 0) break; /* Preboot Cryptex path satisfied both data + ro */
         }
-        if (gi == 1 && shards > 0) break; /* Preboot Cryptex path satisfied both data + ro */
-    }
-    if (shards > 0) {
-        fprintf(stderr, "erhai-wake-warm: dylddata+ro active-warmed %zu KiB across %zu shard(s) (0 B dirty)\n",
-                total_bytes / 1024u, shards);
-        fflush(stderr);
+        if (shards > 0) {
+            fprintf(stderr, "erhai-wake-warm: dylddata+ro active-warmed %zu KiB across %zu shard(s) (0 B dirty)\n",
+                    total_bytes / 1024u, shards);
+            fflush(stderr);
+        }
     }
 
     static const char *const kAllGlobs[] = {
@@ -536,29 +568,38 @@ static uint64_t find_apfs_base_bytes(io_service_t proxy) {
 
 static int submit_warm_ranges(io_service_t svc, const struct hot_range *ranges, size_t n) {
     if (n == 0) return 0;
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)ranges, (CFIndex)(n * sizeof(*ranges)));
-    if (!data) return -1;
-    const void *keys[1] = { CFSTR("WakePinWarm") };
-    const void *vals[1] = { data };
-    CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
-                                              &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks);
-    CFRelease(data);
-    if (!dict) return -1;
-    kern_return_t kr = IORegistryEntrySetCFProperties(svc, dict);
-    CFRelease(dict);
-    if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "erhai-wake-warm: setProperties failed: 0x%x\n", kr);
-        return -1;
+    size_t sent = 0;
+    while (sent < n) {
+        size_t batch = n - sent;
+        if (batch > kL2pSubmitChunk) batch = kL2pSubmitChunk;
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)(ranges + sent),
+                                      (CFIndex)(batch * sizeof(*ranges)));
+        if (!data) return -1;
+        const void *keys[1] = { CFSTR("WakePinWarm") };
+        const void *vals[1] = { data };
+        CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        CFRelease(data);
+        if (!dict) return -1;
+        kern_return_t kr = IORegistryEntrySetCFProperties(svc, dict);
+        CFRelease(dict);
+        if (kr != KERN_SUCCESS) {
+            fprintf(stderr, "erhai-wake-warm: setProperties failed at %zu/%zu: 0x%x\n",
+                    sent, n, kr);
+            return -1;
+        }
+        sent += batch;
     }
     return 1;
 }
 
 static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
+                                 uint64_t max_file_bytes,
                                  struct hot_range *out, size_t *out_n,
                                  size_t *out_bytes, int *logged) {
 #ifdef F_LOG2PHYS_EXT
-    if (*out_n >= kL2pMaxRanges || *out_bytes >= kL2pMaxBytes) return;
+    if (*out_n >= kL2pMaxRanges || *out_bytes >= g_l2p_max_bytes) return;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return;
     struct stat st;
@@ -572,9 +613,9 @@ static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
         return;
     }
     uint64_t fsize = (uint64_t)st.st_size;
-    if (fsize > kCritWarmMaxFile) fsize = kCritWarmMaxFile;
+    if (fsize > max_file_bytes) fsize = max_file_bytes;
     uint64_t off = 0;
-    while (off < fsize && *out_n < kL2pMaxRanges && *out_bytes < kL2pMaxBytes) {
+    while (off < fsize && *out_n < kL2pMaxRanges && *out_bytes < g_l2p_max_bytes) {
         uint64_t rem = fsize - off;
         if (rem > kL2pSliceBytes) rem = kL2pSliceBytes;
         struct log2phys l2p;
@@ -592,8 +633,8 @@ static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
         uint64_t abs_byte = apfs_base + phys_off;
         if (abs_byte >= apfs_base && (abs_byte % kCachePageBytes) == 0 && len >= kCachePageBytes) {
             uint64_t aligned_len = (len / kCachePageBytes) * kCachePageBytes;
-            if (*out_bytes + aligned_len > kL2pMaxBytes) {
-                aligned_len = ((kL2pMaxBytes - *out_bytes) / kCachePageBytes) * kCachePageBytes;
+            if (*out_bytes + aligned_len > g_l2p_max_bytes) {
+                aligned_len = ((g_l2p_max_bytes - *out_bytes) / kCachePageBytes) * kCachePageBytes;
             }
             if (aligned_len >= kCachePageBytes) {
                 out[*out_n].block = abs_byte / kSectorBytes;
@@ -614,7 +655,7 @@ static void collect_l2p_for_path(const char *path, uint64_t apfs_base,
     }
     close(fd);
 #else
-    (void)path; (void)apfs_base; (void)out; (void)out_n; (void)out_bytes; (void)logged;
+    (void)path; (void)apfs_base; (void)max_file_bytes; (void)out; (void)out_n; (void)out_bytes; (void)logged;
 #endif
 }
 
@@ -630,21 +671,43 @@ static void warm_critical_l2p(io_service_t svc) {
     size_t n = 0, bytes = 0;
     int logged = 0;
     for (size_t gi = 0; gi < sizeof(kCriticalGlobs) / sizeof(kCriticalGlobs[0]); ++gi) {
+        if (!kCriticalGlobs[gi].pin_l2p) continue;
         glob_t g;
         memset(&g, 0, sizeof(g));
         if (glob(kCriticalGlobs[gi].pattern, 0, NULL, &g) == 0) {
             for (size_t i = 0; i < g.gl_pathc; ++i) {
-                collect_l2p_for_path(g.gl_pathv[i], apfs_base, ranges, &n, &bytes, &logged);
+                collect_l2p_for_path(g.gl_pathv[i], apfs_base, kCritWarmMaxFile, ranges, &n, &bytes, &logged);
             }
             globfree(&g);
         }
     }
     for (size_t i = 0; i < sizeof(kCriticalFiles) / sizeof(kCriticalFiles[0]); ++i) {
-        collect_l2p_for_path(kCriticalFiles[i].path, apfs_base, ranges, &n, &bytes, &logged);
+        collect_l2p_for_path(kCriticalFiles[i].path, apfs_base, kCritWarmMaxFile, ranges, &n, &bytes, &logged);
+    }
+    size_t dyld_n = 0, dyld_bytes = 0;
+    if (g_is_large_ram) {
+        static const char *const kDyldDirs[] = {
+            "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+            "/System/Library/dyld",
+        };
+        for (size_t di = 0; di < sizeof(kDyldDirs) / sizeof(kDyldDirs[0]); ++di) {
+            size_t before_n = n, before_b = bytes;
+            for (size_t si = 0; si < sizeof(kHotDyldL2pShards) / sizeof(kHotDyldL2pShards[0]); ++si) {
+                char pbuf[512];
+                (void)snprintf(pbuf, sizeof(pbuf), "%s/%s", kDyldDirs[di], kHotDyldL2pShards[si]);
+                collect_l2p_for_path(pbuf, apfs_base, kDyldShardL2pMaxFile, ranges, &n, &bytes, &logged);
+            }
+            if (n > before_n) {
+                dyld_n = n - before_n;
+                dyld_bytes = bytes - before_b;
+                break;
+            }
+        }
     }
     if (n > 0 && submit_warm_ranges(svc, ranges, n) > 0) {
-        fprintf(stderr, "erhai-wake-warm: l2p-warmed %zu range(s) (%zu KiB, apfsBase=%llu)\n",
-                n, bytes / 1024u, (unsigned long long)apfs_base);
+        if (dyld_bytes > 0) g_l2p_dyld_pinned = 1;
+        fprintf(stderr, "erhai-wake-warm: l2p-warmed %zu range(s) (%zu KiB; dyld=%zu range(s) / %zu KiB, apfsBase=%llu)\n",
+                n, bytes / 1024u, dyld_n, dyld_bytes / 1024u, (unsigned long long)apfs_base);
     } else {
         fprintf(stderr, "erhai-wake-warm: l2p-warmed 0 ranges (apfsBase=%llu)\n",
                 (unsigned long long)apfs_base);

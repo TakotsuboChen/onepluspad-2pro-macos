@@ -145,7 +145,7 @@ int main() {
     // WakeReadCache v7 tests (full-associative PinPool + 4-way SmallLruPool & WritePool).
     const uint32_t testPinC = kStdPinNumChunks, testLruC = kStdLruNumChunks, testWrC = kStdWriteNumChunks;
     assert(testPinC == 64u && testLruC == 256u && testWrC == 64u);
-    assert(kLgPinNumChunks == 512u && kLgLruNumChunks == 256u && kLgWriteNumChunks == 128u && kMaxCacheNumChunks == 896u);
+    assert(kLgPinNumChunks == 2048u && kLgLruNumChunks == 128u && kLgWriteNumChunks == 128u && kMaxCacheNumChunks == 2304u);
     const uint32_t testTotalSlots = (testPinC + testLruC + testWrC) * kCacheChunkPages;
     std::vector<CacheSlot> table(testTotalSlots);
     std::vector<uint64_t> hotTable(kWakeHotCap);
@@ -307,7 +307,7 @@ int main() {
     };
 
     // Previously, 5 pages hashing to the same 4-way set evicted one. Now PinPool holds ALL 5
-    // (and up to 100% of pinSlots = 16384 std / 131072 lg) with zero conflict evictions!
+    // (and up to 100% of pinSlots = 16384 std / 524288 lg) with zero conflict evictions!
     std::vector<uint64_t> col;
     uint32_t targetSet = c.pinSetIndex(1);
     for (uint64_t p = 1; col.size() < 8 && p < 1000000; ++p) {
@@ -427,7 +427,7 @@ int main() {
         assert(c.pinValid == 0 && c.lruValid == 0 && c.writeValid == 0);
     }
 
-    // Large-RAM tier (512+256+128 = 896 MiB) geometry, 131072/131072 zero-conflict fill, & backward-shift fuzz.
+    // Large-RAM tier (2048+128+128 = 2304 MiB) geometry, 524288/524288 zero-conflict fill, & backward-shift fuzz.
     {
         const uint32_t lgSlots = (kLgPinNumChunks + kLgLruNumChunks + kLgWriteNumChunks) * kCacheChunkPages;
         std::vector<CacheSlot> lgTable(lgSlots);
@@ -435,7 +435,7 @@ int main() {
         std::vector<int32_t> lgPinIdx(kPinIndexCap);
         WakeReadCacheMeta lg;
         lg.attach(lgTable.data(), lgHot.data(), lgPinIdx.data(), kLgPinNumChunks, kLgLruNumChunks, kLgWriteNumChunks);
-        assert(lg.pinSlots == 131072u && lg.lruSlots == 65536u && lg.writeSlots == 32768u && lg.totalSlots == lgSlots);
+        assert(lg.pinSlots == 524288u && lg.lruSlots == 32768u && lg.writeSlots == 32768u && lg.totalSlots == lgSlots);
         const uint64_t lep = lg.writeEpoch;
         int32_t ls = lg.beginFill(777, 144, lep);
         assert(ls >= 0 && !lg.isPinSlot(ls) && !lg.isWriteSlot(ls) && lg.finishFill(ls, 777, lep, true));
@@ -445,12 +445,12 @@ int main() {
         assert(lw >= 0 && lg.isWriteSlot(lw) && lg.finishWriteThrough(lw, 778, ltok, true));
         assert(lg.lookupAll(777 * 8, 16, slots, nPages) && nPages == 2);
         lg.unpinSlots(slots, nPages);
-        // 32 MiB write on 896 MiB pool (threshold 19114 pages = 74.6 MiB) must NOT wipe unrelated page 777.
+        // 32 MiB write on 2304 MiB pool (threshold 49152 pages = 192 MiB) must NOT wipe unrelated page 777.
         lg.invalidateRange(500000 * 8, 8192u * kCacheSectorsPerPage);
         assert(lg.lookupAll(777 * 8, 16, slots, nPages) && nPages == 2);
         lg.unpinSlots(slots, nPages);
 
-        // Full 131072/131072 PinPool fill (zero collisions) + randomized insert/delete backward-shift stress.
+        // Full 524288/524288 PinPool fill (zero collisions) + randomized insert/delete backward-shift stress.
         lg.resetAll();
         lg.pinEvicts = 0;
         const uint64_t fep = lg.writeEpoch;
@@ -459,13 +459,13 @@ int main() {
             int32_t s = lg.beginFill(pg, 8, fep, true);
             assert(s >= 0 && lg.finishFill(s, pg, fep, true));
         }
-        assert(lg.pinValid == 131072u && lg.pinUsed == 131072u && lg.pinEvicts == 0);
+        assert(lg.pinValid == 524288u && lg.pinUsed == 524288u && lg.pinEvicts == 0);
         checkPinInvariants(lg);
         // Delete half via invalidateRange (triggers heavy backward-shift deletion), then reinsert & recheck.
         uint64_t xors = 0x123456789abcdef1ull;
         for (uint32_t step = 0; step < 50000u; ++step) {
             xors ^= xors << 13; xors ^= xors >> 7; xors ^= xors << 17;
-            const uint32_t pick = uint32_t(xors % 160000u);
+            const uint32_t pick = uint32_t(xors % 600000u);
             const uint64_t pg = 4000000ull + uint64_t(pick) * 3ull;
             if ((step & 1u) == 0u) {
                 lg.invalidateRange(pg * 8, 8);

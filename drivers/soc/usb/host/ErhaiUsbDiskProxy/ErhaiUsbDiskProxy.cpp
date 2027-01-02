@@ -549,7 +549,7 @@ public:
         if (nRanges > 0) {
             const uint64_t t0 = nowMs();
             uint64_t dl = 0;
-            clock_interval_to_deadline(250, kMillisecondScale, &dl);
+            clock_interval_to_deadline(600, kMillisecondScale, &dl);
             uint32_t doneRanges = 0, donePages = 0, skipRead = 0, skipFill = 0, step = 0;
             const uint32_t startCur = fRefillCursor % nRanges;
             for (; step < nRanges && mach_absolute_time() < dl; ++step) {
@@ -1145,7 +1145,7 @@ bool ErhaiUsbDiskProxy::initWithFirstBackend(IOBlockStorageDevice *dev, IOServic
                 fCacheReady = true;
                 fCacheLruReady = (lruChunks > 0);
                 fCacheWriteReady = (writeChunks > 0);
-                note("wake-cache v8: pin=%u MiB (full-assoc) lru=%u MiB write=%u MiB maxMem=%llu MiB",
+                note("wake-cache v9: pin=%u MiB (full-assoc) lru=%u MiB write=%u MiB maxMem=%llu MiB",
                      pinChunks, lruChunks, writeChunks, (unsigned long long)(max_mem >> 20));
             } else {
                 note("wake-cache: PinPool alloc failed (%u/%u); disabled", gotPin, targetPin);
@@ -2003,7 +2003,7 @@ void ErhaiUsbDiskProxy::runCandidateVerify() {
             const uint64_t pEv = fCache.pinEvicts, pWrInv = fCache.pinWriteInvals, pLgInv = fCache.pinLargeWrInvals;
             for (uint32_t i = 0; i < mN; ++i) missSnap[i] = fCache.missLog[i];
             IOSimpleLockUnlock(fCacheLock);
-            note("wake-cache v8: h=%u m=%u w=%u u=%u pin=%u/%u ev=%llu wrInv=%llu lgInv=%llu lru=%u wp=%u wf=%llu wh=%llu hot=%u prom=%llu fills=%llu bulk=%llu bulkR=%llu o256k=%llu wrSkip=%llu",
+            note("wake-cache v9: h=%u m=%u w=%u u=%u pin=%u/%u ev=%llu wrInv=%llu lgInv=%llu lru=%u wp=%u wf=%llu wh=%llu hot=%u prom=%llu fills=%llu bulk=%llu bulkR=%llu o256k=%llu wrSkip=%llu",
                  wHits, wMiss, wWr, wUnc, pVal, fCache.pinSlots,
                  (unsigned long long)pEv, (unsigned long long)pWrInv, (unsigned long long)pLgInv,
                  lVal, wrVal,
